@@ -9,7 +9,7 @@ The sample code uses the `mcpserver` and `httpx` libraries. You can install thes
 You can try the sample code by running:
 
 ```
-python mcp.py
+python server.py
 ```
 
 You can use the following token that provides example data from the PagerDuty API:
