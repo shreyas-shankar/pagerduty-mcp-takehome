@@ -1,0 +1,60 @@
+"""End-to-end through the MCP layer, in-process: what an MCP client actually sees."""
+
+import asyncio
+
+import pytest
+from mcp import Client
+
+import server
+
+from .conftest import page, service
+
+
+@pytest.fixture(autouse=True)
+def fresh_client(monkeypatch):
+    monkeypatch.setenv("PAGERDUTY_API_TOKEN", "test-token")
+    monkeypatch.setattr(server, "_client", None)
+    yield
+    if server._client is not None:
+        server._client.close()
+
+
+def call(name, args=None):
+    async def run():
+        async with Client(server.mcp) as c:
+            if name is None:
+                return await c.list_tools()
+            return await c.call_tool(name, args or {})
+
+    return asyncio.run(run())
+
+
+def test_exposes_the_four_tools():
+    names = {t.name for t in call(None).tools}
+    assert names == {"list_services", "get_oncall", "list_incidents", "get_incident_context"}
+
+
+def test_expected_errors_reach_the_model_with_their_message(api):
+    api.get("/services", params={"query": "Payments"}).respond(json=page("services", []))
+    api.get("/services").respond(json=page("services", [service("P1", "Checkout")]))
+
+    result = call("get_oncall", {"service": "Payments"})
+
+    assert result.is_error
+    text = result.content[0].text
+    assert "No service matches 'Payments'" in text
+    assert "Checkout" in text
+
+
+def test_missing_token_is_a_clear_error(monkeypatch):
+    monkeypatch.delenv("PAGERDUTY_API_TOKEN")
+    result = call("list_services")
+    assert result.is_error
+    assert "PAGERDUTY_API_TOKEN" in result.content[0].text
+
+
+def test_successful_call_returns_structured_content(api):
+    api.get("/services").respond(json=page("services", [service("P1", "Checkout")]))
+    result = call("list_services")
+    assert not result.is_error
+    assert result.structured_content["services"][0]["name"] == "Checkout"
