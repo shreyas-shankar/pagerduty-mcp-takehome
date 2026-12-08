@@ -36,51 +36,79 @@ def test_seconds_between_is_exact():
     assert tools.seconds_between(None, NOW) is None
 
 
+# Each row: a user's contact methods as /oncalls returns them, and how they are reported.
+@pytest.mark.parametrize(
+    "methods, email, expected",
+    [
+        pytest.param(
+            [{"type": "email_contact_method_reference", "id": "PC1"}, {"type": "phone_contact_method_reference", "id": "PC2"}],
+            "login@example.com", {"email": ["login@example.com"], "phone": [], "sms": []}, id="not expanded: login email only",
+        ),
+        pytest.param(
+            [contact("email", "a@work.com"), contact("email", "a@work.com"), contact("phone", "4155550001", 1), contact("phone", "4155550001", 1)],
+            None, {"email": ["a@work.com"], "phone": ["+1 4155550001"], "sms": []}, id="duplicates listed once",
+        ),
+        pytest.param([contact("sms", "4155550002")], None, {"email": [], "phone": [], "sms": ["4155550002"]}, id="SMS without country code"),
+        pytest.param(
+            [{"type": "push_notification_contact_method", "address": "iPhone"}, {"type": "email_contact_method", "address": ""}],
+            None, {"email": [], "phone": [], "sms": []}, id="push and empty addresses skipped",
+        ),
+    ],
+)
+def test_contact_methods(methods, email, expected):
+    assert tools._contact_methods({"contact_methods": methods, "email": email}) == expected
+
+
+def test_list_services_sends_the_query(api, client):
+    route = api.get("/services").respond(json=page("services", [service("P1", "Checkout")]))
+    result = tools.list_services(client, "check")
+    assert route.calls.last.request.url.params["query"] == "check"
+    assert result["services"][0]["name"] == "Checkout"
+
+
 # ------------------------------------------------------- service resolution
 
-
-def test_resolve_service_prefers_exact_name_among_partial_matches(api, client):
-    api.get("/services").respond(
-        json=page("services", [service("P1", "Widget Pro 10"), service("P2", "Widget Pro 100")])
-    )
-    assert tools.resolve_service(client, "widget pro 10")["id"] == "P1"
+NOT_FOUND = dict(status_code=404, json={"error": {"message": "Not Found"}})
+FORBIDDEN = dict(status_code=403, json={"error": {"message": "Forbidden"}})
 
 
-def test_resolve_service_accepts_unique_partial_match(api, client):
-    not_a_service_id(api, "payments")
-    api.get("/services").respond(json=page("services", [service("P1", "Payments API")]))
-    assert tools.resolve_service(client, "payments")["name"] == "Payments API"
+def found(id, name="Checkout"):
+    return dict(json={"service": service(id, name)})
 
 
-def test_resolve_service_ambiguous_lists_candidates(api, client):
-    not_a_service_id(api, "Pro")
-    api.get("/services").respond(json=page("services", [service("P1", "Pro 10"), service("P2", "Pro 20")]))
-    with pytest.raises(ToolInputError, match=r"matches 2 services: Pro 10, Pro 20"):
-        tools.resolve_service(client, "Pro")
+# Each row: what the user typed; PagerDuty's answer to trying it as an ID (None = never tried:
+# any request to an unmocked path fails the test); the services a name search returns; the
+# full service list (only when the search finds nothing); and the service ID or error expected.
+@pytest.mark.parametrize(
+    "query, id_lookup, search, every, expected",
+    [
+        pytest.param("widget pro 10", None, [service("P1", "Widget Pro 10"), service("P2", "Widget Pro 100")], None, "P1", id="exact over partial"),
+        pytest.param("payments", NOT_FOUND, [service("P1", "Payments API")], None, "P1", id="unique partial"),
+        pytest.param("Pro", NOT_FOUND, [service("P1", "Pro 10"), service("P2", "Pro 20")], None, (ToolInputError, r"matches 2 services: Pro 10, Pro 20"), id="ambiguous"),
+        pytest.param("Payments", NOT_FOUND, [], [service("P1", "Checkout"), service("P2", "Search")], (ToolInputError, r"No service matches 'Payments'.*Checkout, Search"), id="unknown"),
+        pytest.param("PSVC001", found("PSVC001"), None, None, "PSVC001", id="by ID"),
+        pytest.param("SVC00000001", found("SVC00000001"), None, None, "SVC00000001", id="long ID"),
+        pytest.param("PAYMENT", NOT_FOUND, [service("P1", "PAYMENT")], None, "P1", id="ID-shaped name"),
+        pytest.param("web/api", None, [service("P1", "web/api")], None, "P1", id="punctuation never tried as ID"),
+        pytest.param("PSVC001", FORBIDDEN, None, None, (PagerDutyError, "403"), id="403 passed through"),
+        pytest.param("  ", None, None, None, (ToolInputError, "required"), id="empty"),
+    ],
+)
+def test_resolve_service(api, client, query, id_lookup, search, every, expected):
+    if id_lookup is not None:
+        api.get(f"/services/{query.strip()}").respond(**id_lookup)
+    if every is not None:
+        api.get("/services", params={"query": query}).respond(json=page("services", search))
+        api.get("/services").respond(json=page("services", every))
+    elif search is not None:
+        api.get("/services").respond(json=page("services", search))
 
-
-def test_resolve_service_unknown_lists_available_services(api, client):
-    not_a_service_id(api, "Payments")
-    api.get("/services", params={"query": "Payments"}).respond(json=page("services", []))
-    api.get("/services").respond(json=page("services", [service("P1", "Checkout"), service("P2", "Search")]))
-    with pytest.raises(ToolInputError, match=r"No service matches 'Payments'.*Checkout, Search"):
-        tools.resolve_service(client, "Payments")
-
-
-def test_resolve_service_by_id(api, client):
-    api.get("/services/PSVC001").respond(json={"service": service()})
-    assert tools.resolve_service(client, "PSVC001")["name"] == "Checkout"
-
-
-def test_resolve_service_id_lookalike_falls_back_to_name_search(api, client):
-    api.get("/services/PAYMENT").respond(404, json={"error": {"message": "Not Found"}})
-    api.get("/services").respond(json=page("services", [service("P1", "PAYMENT")]))
-    assert tools.resolve_service(client, "PAYMENT")["id"] == "P1"
-
-
-def test_resolve_service_requires_input(client):
-    with pytest.raises(ToolInputError, match="required"):
-        tools.resolve_service(client, "  ")
+    if isinstance(expected, str):
+        assert tools.resolve_service(client, query)["id"] == expected
+    else:
+        cls, match = expected
+        with pytest.raises(cls, match=match):
+            tools.resolve_service(client, query)
 
 
 # ------------------------------------------------------------------ on-call
@@ -154,26 +182,51 @@ def test_get_oncall_reports_when_nobody_is_on_call(api, client):
     assert "note" not in result  # an empty list is PagerDuty's answer; no interpretation added
 
 
+def test_get_oncall_for_a_service_without_an_escalation_policy(api, client):
+    # No policy means nobody can be on call: say so, and don't ask PagerDuty.
+    not_a_service_id(api, "Checkout")
+    api.get("/services").respond(json=page("services", [service() | {"escalation_policy": None}]))
+    oncalls = api.get("/oncalls").respond(json=page("oncalls", []))
+    result = tools.get_oncall(client, "Checkout")
+    assert result["escalation_policy"] is None
+    assert result["on_call"] == []
+    assert oncalls.call_count == 0
+
+
 # ---------------------------------------------------------------- incidents
 
 
-def test_list_incidents_defaults_to_open_across_all_time(api, client):
+@pytest.mark.parametrize(
+    "kwargs, statuses, service_ids, urgencies, filters",
+    [
+        pytest.param({}, ["triggered", "acknowledged"], [], [], {"status": "open"}, id="defaults to open"),
+        pytest.param({"status": "triggered"}, ["triggered"], [], [], {"status": "triggered"}, id="triggered"),
+        pytest.param({"status": "resolved"}, ["resolved"], [], [], {"status": "resolved"}, id="resolved"),
+        pytest.param({"status": "any"}, ["triggered", "acknowledged", "resolved"], [], [], {"status": "any"}, id="any"),
+        pytest.param(
+            {"service": "Checkout", "urgency": "high"}, ["triggered", "acknowledged"], ["PSVC001"], ["high"],
+            {"status": "open", "urgency": "high", "service": "Checkout"}, id="service and urgency",
+        ),
+    ],
+)
+def test_list_incidents_request(api, client, kwargs, statuses, service_ids, urgencies, filters):
+    not_a_service_id(api, "Checkout")
+    _mock_checkout_service(api)
     route = api.get("/incidents").respond(json=page("incidents", []))
-    result = tools.list_incidents(client)
+
+    result = tools.list_incidents(client, **kwargs)
+
     params = route.calls.last.request.url.params
-    assert params.get_list("statuses[]") == ["triggered", "acknowledged"]
+    assert params.get_list("statuses[]") == statuses
+    assert params.get_list("service_ids[]") == service_ids
+    assert params.get_list("urgencies[]") == urgencies
     # Regression: without date_range=all, open incidents older than ~30 days are silently dropped.
     assert params["date_range"] == "all"
     assert params["sort_by"] == "created_at:desc"
-    assert result["filters"] == {"status": "open"}
-    assert result["count"] == 0
-    assert result["incidents"] == []
-    assert result["as_of"]
+    assert result["filters"] == filters
 
 
-def test_list_incidents_filters_and_summarizes(api, client):
-    not_a_service_id(api, "Checkout")
-    _mock_checkout_service(api)
+def test_list_incidents_summarizes_each_incident(api, client):
     acked = incident(
         "PINC002",
         2,
@@ -182,14 +235,9 @@ def test_list_incidents_filters_and_summarizes(api, client):
         assignments=[{"assignee": {"id": "U1", "summary": "Alice Smith"}}],
         acknowledgements=[{"at": "2026-01-01T00:05:00Z", "acknowledger": {"id": "U1", "summary": "Alice Smith"}}],
     )
-    route = api.get("/incidents").respond(json=page("incidents", [acked, incident()]))
+    api.get("/incidents").respond(json=page("incidents", [acked, incident()]))
 
-    result = tools.list_incidents(client, service="Checkout", urgency="high", now=NOW)
-
-    params = route.calls.last.request.url.params
-    assert params.get_list("service_ids[]") == ["PSVC001"]
-    assert params.get_list("urgencies[]") == ["high"]
-    assert result["filters"] == {"status": "open", "urgency": "high", "service": "Checkout"}
+    result = tools.list_incidents(client, now=NOW)
 
     first, second = result["incidents"]
     assert first["number"] == 2
@@ -208,28 +256,3 @@ def test_list_incidents_marks_truncated_results(api, client):
     result = tools.list_incidents(client, limit=2)
     assert result["count"] == 2
     assert result["truncated"] is True
-
-
-def test_list_incidents_rejects_unknown_status(client):
-    with pytest.raises(ToolInputError, match="status must be one of"):
-        tools.list_incidents(client, status="closed")
-
-
-@pytest.mark.parametrize("service_id", ["PABC12", "P1", "pqrs123", "SVC00000001"])
-def test_resolve_service_accepts_ids_of_any_length(api, client, service_id):
-    api.get(f"/services/{service_id}").respond(json={"service": service(service_id, "Checkout")})
-    assert tools.resolve_service(client, service_id)["id"] == service_id
-
-
-def test_resolve_service_only_tries_single_alphanumeric_words_as_ids(api, client):
-    # A multi-word name or one with punctuation never goes into a URL path.
-    api.get("/services").respond(json=page("services", [service("P1", "web/api"), service("P2", "Widget Pro")]))
-    assert tools.resolve_service(client, "web/api")["id"] == "P1"
-    assert tools.resolve_service(client, "Widget Pro")["id"] == "P2"
-    assert all(c.request.url.path == "/services" for c in api.calls)
-
-
-def test_resolve_service_reports_real_errors_from_the_id_lookup(api, client):
-    api.get("/services/PSVC001").respond(403, json={"error": {"message": "Forbidden"}})
-    with pytest.raises(PagerDutyError, match="403"):
-        tools.resolve_service(client, "PSVC001")

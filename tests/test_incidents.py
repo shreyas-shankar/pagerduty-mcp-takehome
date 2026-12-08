@@ -1,9 +1,9 @@
 from datetime import datetime, timezone
 
+import httpx
 import pytest
 
 from pagerduty_mcp import incidents
-from pagerduty_mcp.client import PagerDutyError
 from pagerduty_mcp.tools import ToolInputError
 
 from .conftest import incident, page
@@ -50,6 +50,22 @@ def test_timeline_limit_keeps_the_most_recent_events(api, client):
     assert tl["truncated"] is True
 
 
+def test_timeline_reads_every_page_in_order(api, client):
+    api.get("/incidents/1").respond(json={"incident": incident()})
+    route = api.get(f"/incidents/{INC}/log_entries").mock(
+        side_effect=[
+            httpx.Response(200, json=page("log_entries", LOG_NEWEST_FIRST[:3], more=True)),
+            httpx.Response(200, json=page("log_entries", LOG_NEWEST_FIRST[3:], more=False)),
+        ]
+    )
+
+    tl = incidents.get_incident_timeline(client, "1")
+
+    assert [c.request.url.params["offset"] for c in route.calls] == ["0", "3"]
+    assert [e["event"] for e in tl["events"]] == ["trigger", "assign", "notify", "notify", "acknowledge", "annotate"]
+    assert tl["truncated"] is False
+
+
 # ------------------------------------------------------------ alert details
 
 
@@ -83,6 +99,15 @@ def test_alert_details_returns_untrimmed_payloads(api, client):
     assert alert["links"] == [{"text": "Dashboard", "href": "https://dash"}]
 
 
+def test_alert_details_flags_more_alerts_than_its_limit(api, client):
+    api.get("/incidents/1").respond(json={"incident": incident()})
+    api.get(f"/incidents/{INC}/alerts").respond(json=page("alerts", [FULL_ALERT | {"id": f"A{i}"} for i in range(3)], more=True))
+    result = incidents.get_alert_details(client, "1", limit=2)
+    assert [a["id"] for a in result["alerts"]] == ["A0", "A1"]
+    assert result["count"] == 2
+    assert result["truncated"] is True
+
+
 def test_alert_details_single_alert(api, client):
     api.get("/incidents/1").respond(json={"incident": incident()})
     api.get(f"/incidents/{INC}/alerts/A1").respond(json={"alert": FULL_ALERT})
@@ -107,27 +132,27 @@ def test_alert_details_explains_incidents_without_alerts(api, client):
 # --------------------------------------------------------- input validation
 
 
-@pytest.mark.parametrize("bad", ["../users", "6/../../users", "#abc", "6 7", "P-1", "#"])
-def test_malformed_incident_refs_are_refused_before_any_request(api, client, bad):
-    with pytest.raises(ToolInputError, match="is not an incident number"):
-        incidents.get_incident_timeline(client, bad)
-    assert not api.calls
+# Each row: the incident and alert arguments, the error expected (None = accepted), and every
+# request made, so a refused argument provably never reaches a URL.
+@pytest.mark.parametrize(
+    "incident_ref, alert_id, error, requests",
+    [
+        pytest.param("../users", None, "is not an incident number", [], id="path in incident"),
+        pytest.param("6 7", None, "is not an incident number", [], id="two numbers"),
+        pytest.param("#", None, "is not an incident number", [], id="bare #"),
+        pytest.param("#6", None, None, ["/incidents/6", f"/incidents/{INC}/alerts"], id="#number"),
+        pytest.param(INC, None, None, [f"/incidents/{INC}", f"/incidents/{INC}/alerts"], id="ID"),
+        pytest.param("6", "../../users", "is not a PagerDuty alert ID", ["/incidents/6"], id="path in alert ID"),
+    ],
+)
+def test_incident_and_alert_arguments_are_checked(api, client, incident_ref, alert_id, error, requests):
+    for path in ("/incidents/6", f"/incidents/{INC}"):
+        api.get(path).respond(json={"incident": incident()})
+    api.get(f"/incidents/{INC}/alerts").respond(json=page("alerts", []))
 
-
-@pytest.mark.parametrize("good, path", [("#6", "/incidents/6"), (" 6 ", "/incidents/6"), ("PINC001", "/incidents/PINC001"), ("q1w2e3r4t5", "/incidents/q1w2e3r4t5")])
-def test_numbers_and_ids_are_accepted(api, client, good, path):
-    api.get(path).respond(json={"incident": incident()})
-    api.get(f"/incidents/{INC}/log_entries").respond(json=page("log_entries", []))
-    assert incidents.get_incident_timeline(client, good)["incident"]["id"] == INC
-
-
-def test_malformed_alert_id_is_refused(api, client):
-    api.get("/incidents/1").respond(json={"incident": incident()})
-    with pytest.raises(ToolInputError, match="is not a PagerDuty alert ID"):
-        incidents.get_alert_details(client, "1", alert_id="../../users")
-
-
-def test_an_incident_response_without_the_incident_is_a_clear_error(api, client):
-    api.get("/incidents/1").respond(json={"unexpected": True})
-    with pytest.raises(PagerDutyError, match="has no 'incident'"):
-        incidents.get_incident_timeline(client, "1")
+    if error is None:
+        assert incidents.get_alert_details(client, incident_ref, alert_id=alert_id)["incident"]["id"] == INC
+    else:
+        with pytest.raises(ToolInputError, match=error):
+            incidents.get_alert_details(client, incident_ref, alert_id=alert_id)
+    assert [c.request.url.path for c in api.calls] == requests

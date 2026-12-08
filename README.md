@@ -90,3 +90,10 @@ python -m pytest
 ```
 
 The tests mock the PagerDuty API, so they need no token.
+
+`tests/test_live.py` checks our reading of the API against a real account. It only reads data,
+and it is skipped unless `PAGERDUTY_API_TOKEN` is set:
+
+```bash
+PAGERDUTY_API_TOKEN=<your_token> python -m pytest tests/test_live.py
+```

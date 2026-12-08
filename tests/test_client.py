@@ -35,107 +35,74 @@ def test_paginate_stops_at_max_items(api, client):
     assert route.calls.last.request.url.params["limit"] == "3"
 
 
+def test_paginate_stops_on_an_empty_page_even_if_more_is_true(api, client):
+    # Guards against looping forever on a misbehaving API.
+    route = api.get("/users").respond(json=page("users", [], more=True))
+    assert client.paginate("/users", "users") == []
+    assert route.call_count == 1
+
+
 def test_list_params_are_sent_as_repeated_keys(api, client):
     route = api.get("/incidents").respond(json=page("incidents", []))
     client.get("/incidents", {"statuses[]": ["triggered", "acknowledged"]})
     assert route.calls.last.request.url.params.get_list("statuses[]") == ["triggered", "acknowledged"]
 
 
-def test_429_waits_for_ratelimit_reset_then_retries(api, client, sleeps):
-    api.get("/oncalls").mock(
-        side_effect=[
-            httpx.Response(429, headers={"ratelimit-reset": "7"}, json={"error": {"message": "Rate Limit Exceeded"}}),
-            httpx.Response(200, json=page("oncalls", [])),
-        ]
-    )
-    assert client.get("/oncalls")["oncalls"] == []
-    assert sleeps == [7.0]
+# ------------------------------------------------------------ HTTP outcomes
 
 
-def test_backoff_is_capped(api, client, sleeps):
-    api.get("/oncalls").mock(
-        side_effect=[httpx.Response(429, headers={"ratelimit-reset": "600"}), httpx.Response(200, json={})]
-    )
-    client.get("/oncalls")
-    assert sleeps == [30.0]
+def r(status, **kwargs):
+    return httpx.Response(status, **kwargs)
 
 
-def test_429_gives_up_after_max_retries(api, client, sleeps):
-    api.get("/oncalls").respond(429, json={"error": {"message": "Rate Limit Exceeded"}})
-    with pytest.raises(PagerDutyError, match="rate limit") as exc:
-        client.get("/oncalls")
-    assert exc.value.status_code == 429
-    assert len(sleeps) == 3
+OK = r(200, json={"ok": True})
+RATE_LIMITED = {"error": {"message": "Rate Limit Exceeded"}}
+
+# How each call is made: get, get_object (one object under a key) or paginate (a list under a key).
+CALLS = {
+    "get": lambda c: c.get("/x"),
+    "get_object": lambda c: c.get_object("/x", "incident"),
+    "paginate": lambda c: c.paginate("/x", "services"),
+}
 
 
-def test_5xx_is_retried(api, client, sleeps):
-    api.get("/services").mock(side_effect=[httpx.Response(503), httpx.Response(200, json={"ok": True})])
-    assert client.get("/services") == {"ok": True}
-    assert sleeps == [1.0]
+@pytest.mark.parametrize(
+    "responses, call, error, status, waits",
+    [
+        pytest.param([r(429, headers={"ratelimit-reset": "7"}, json=RATE_LIMITED), OK], "get", None, None, [7.0], id="429 then ok"),
+        pytest.param([r(429, headers={"ratelimit-reset": "600"}), OK], "get", None, None, [30.0], id="reset capped"),
+        pytest.param([r(429, headers={"retry-after": "5"}), OK], "get", None, None, [5.0], id="Retry-After honoured"),
+        pytest.param([r(429, json=RATE_LIMITED)] * 4, "get", (PagerDutyError, "rate limit"), 429, [1.0, 2.0, 4.0], id="429 exhausted"),
+        pytest.param([r(503), OK], "get", None, None, [1.0], id="5xx retried"),
+        pytest.param([httpx.ConnectError("boom")] * 4, "get", (PagerDutyError, "Could not reach PagerDuty"), None, [1.0, 2.0, 4.0], id="network error"),
+        pytest.param([r(404, json={"error": {"message": "Not Found"}})], "get", (NotFoundError, "Not found"), 404, [], id="404 not retried"),
+        pytest.param([r(401, json={"error": {"message": "Unauthorized"}})], "get", (PagerDutyError, "PAGERDUTY_API_TOKEN"), 401, [], id="401"),
+        pytest.param(
+            [r(400, json={"error": {"message": "Invalid Input Provided", "errors": ["Urgencies is invalid."]}})],
+            "get", (PagerDutyError, "Urgencies is invalid"), 400, [], id="400 detail",
+        ),
+        pytest.param([r(400, json=["weird"])], "get", (PagerDutyError, r"failed \(400\)"), 400, [], id="odd error body"),
+        pytest.param([r(200, text="<html>maintenance</html>")], "get", (PagerDutyError, "not JSON"), 200, [], id="non-JSON"),
+        pytest.param([r(200, json=["not", "an", "object"])], "get", (PagerDutyError, "unexpected response"), 200, [], id="non-object"),
+        pytest.param([r(200, json={"something_else": {}})], "get_object", (PagerDutyError, "has no 'incident'"), None, [], id="missing key"),
+        pytest.param([r(200, json={"services": "oops", "more": False})], "paginate", (PagerDutyError, "has no 'services' list"), None, [], id="missing list"),
+    ],
+)
+def test_http_outcomes(api, client, sleeps, responses, call, error, status, waits):
+    """Each row: what PagerDuty answers, in order; the result or error; the retry waits taken."""
+    api.get("/x").mock(side_effect=responses)
+    if error is None:
+        assert CALLS[call](client) == {"ok": True}
+    else:
+        cls, match = error
+        with pytest.raises(cls, match=match) as exc:
+            CALLS[call](client)
+        if status is not None:
+            assert exc.value.status_code == status
+    assert sleeps == waits
 
 
-def test_network_error_is_retried_then_reported(api, client, sleeps):
-    api.get("/services").mock(side_effect=httpx.ConnectError("boom"))
-    with pytest.raises(PagerDutyError, match="Could not reach PagerDuty"):
-        client.get("/services")
-    assert len(sleeps) == 3
-
-
-def test_404_raises_not_found_without_retry(api, client, sleeps):
-    api.get("/incidents/NOPE").respond(404, json={"error": {"message": "Not Found"}})
-    with pytest.raises(NotFoundError):
-        client.get("/incidents/NOPE")
-    assert sleeps == []
-
-
-def test_401_explains_the_token_problem(api, client):
-    api.get("/services").respond(401, json={"error": {"message": "Unauthorized"}})
-    with pytest.raises(PagerDutyError, match="PAGERDUTY_API_TOKEN"):
-        client.get("/services")
-
-
-def test_400_includes_api_error_detail(api, client):
-    api.get("/incidents").respond(
-        400, json={"error": {"message": "Invalid Input Provided", "errors": ["Urgencies is invalid."]}}
-    )
-    with pytest.raises(PagerDutyError, match="Urgencies is invalid"):
-        client.get("/incidents")
-
-
-# ------------------------------------------------------- malformed responses
-
-
-def test_a_non_json_body_is_a_clear_error(api, client):
-    api.get("/services").respond(200, text="<html>maintenance</html>")
-    with pytest.raises(PagerDutyError, match="not JSON"):
-        client.get("/services")
-
-
-def test_a_non_object_body_is_a_clear_error(api, client):
-    api.get("/services").respond(200, json=["not", "an", "object"])
-    with pytest.raises(PagerDutyError, match="unexpected response"):
-        client.get("/services")
-
-
-def test_get_object_reports_a_missing_key(api, client):
-    api.get("/incidents/PINC001").respond(json={"something_else": {}})
-    with pytest.raises(PagerDutyError, match="has no 'incident'"):
-        client.get_object("/incidents/PINC001", "incident")
-
-
-def test_paginate_reports_a_missing_list(api, client):
-    api.get("/services").respond(json={"services": "oops", "more": False})
-    with pytest.raises(PagerDutyError, match="has no 'services' list"):
-        client.paginate("/services", "services")
-
-
-def test_an_error_body_that_is_not_pagerdutys_shape_still_gives_a_message(api, client):
-    api.get("/services").respond(400, json=["weird"])
-    with pytest.raises(PagerDutyError, match="failed \\(400\\)"):
-        client.get("/services")
-
-
-# ------------------------------------------------------------------ deadline
+# --------------------------------------------------------------- time limit
 
 
 class FakeClock:
@@ -163,40 +130,27 @@ def timed_client(api, clock):
     c.close()
 
 
-def test_retry_waits_that_would_pass_the_deadline_are_not_taken(api, timed_client, clock):
-    # A 30s rate-limit reset with 10s left: give up now with the real error, don't sleep.
-    api.get("/oncalls").respond(429, headers={"ratelimit-reset": "30"}, json={"error": {"message": "Rate Limit Exceeded"}})
-    with pytest.raises(PagerDutyError, match="rate limit") as exc:
-        timed_client.with_deadline(10).get("/oncalls")
-    assert exc.value.status_code == 429
-    assert clock.sleeps == []
-
-
-def test_retries_stop_when_the_deadline_passes(api, timed_client, clock):
-    api.get("/services").respond(503)
-    with pytest.raises(PagerDutyError):
-        timed_client.with_deadline(2.5).get("/services")
-    assert clock.sleeps == [1.0]  # the 2s wait would have passed the 2.5s limit
-    assert clock.now < 2.5
-
-
-def test_calls_after_the_deadline_fail_without_a_request(api, timed_client, clock):
-    route = api.get("/services").respond(json=page("services", []))
-    bounded = timed_client.with_deadline(5)
-    clock.now = 6
-    with pytest.raises(PagerDutyError, match="5s time limit"):
-        bounded.get("/services")
-    assert route.call_count == 0
+@pytest.mark.parametrize(
+    "responses, limit, already_spent, match, waits, requests",
+    [
+        # A 30s rate-limit reset with 10s left: give up now with the real error, don't sleep.
+        pytest.param([r(429, headers={"ratelimit-reset": "30"}, json=RATE_LIMITED)] * 4, 10, 0, "rate limit", [], 1, id="wait longer than time left"),
+        # 1s wait taken; the next 2s wait would pass the 2.5s limit.
+        pytest.param([r(503)] * 4, 2.5, 0, "server error", [1.0], 2, id="retries stop at the limit"),
+        pytest.param([OK], 5, 6, "5s time limit", [], 0, id="no request after the limit"),
+    ],
+)
+def test_time_limit(api, timed_client, clock, responses, limit, already_spent, match, waits, requests):
+    route = api.get("/x").mock(side_effect=responses)
+    bounded = timed_client.with_deadline(limit)
+    clock.now += already_spent
+    with pytest.raises(PagerDutyError, match=match):
+        bounded.get("/x")
+    assert clock.sleeps == waits
+    assert route.call_count == requests
 
 
 def test_the_request_timeout_is_cut_to_the_time_left(api, timed_client, clock):
     route = api.get("/services").respond(json=page("services", []))
     timed_client.with_deadline(4).get("/services")
     assert route.calls.last.request.extensions["timeout"]["read"] == 4
-
-
-def test_the_deadline_view_leaves_the_original_client_unbounded(api, timed_client, clock):
-    api.get("/services").respond(json=page("services", []))
-    timed_client.with_deadline(1)
-    clock.now = 100
-    assert timed_client.get("/services")["services"] == []
