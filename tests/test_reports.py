@@ -163,38 +163,36 @@ def healthy():
         return report, changes.calls.last.request.url.params
 
 
-HEALTHY = [
-    # failure: where it broke
-    (("failure", "sources"), ["checkout-7f9c", "CartService"]),
-    (("failure", "service"), {"id": "PSVC001", "name": "Checkout", "description": "Takes customer payments"}),
-    (("failure", "trigger", "source"), "api"),
-    (("failure", "alerts_searched"), 2),
-    (("failure", "stack_traces", "truncated"), False),
-    (("failure", "errors", "truncated"), False),
-    (("failure", "key_details", "items", "region"), "us-east-1"),
-    (("failure", "key_details", "truncated"), False),
-    # changes: newest first, with exact seconds before the incident; no "suspect" flag
-    (
-        ("changes", "on_service_in_24h_before_incident"),
-        {
+# One row per part of the report: {path in the report: expected value}.
+HEALTHY = {
+    "failure": {
+        ("failure", "sources"): ["checkout-7f9c", "CartService"],
+        ("failure", "service"): {"id": "PSVC001", "name": "Checkout", "description": "Takes customer payments"},
+        ("failure", "trigger", "source"): "api",
+        ("failure", "alerts_searched"): 2,
+        ("failure", "stack_traces", "truncated"): False,
+        ("failure", "errors", "truncated"): False,
+        ("failure", "key_details", "items", "region"): "us-east-1",
+        ("failure", "key_details", "truncated"): False,
+    },
+    "changes": {
+        # newest first, with exact seconds before the incident; no "suspect" flag
+        ("changes", "on_service_in_24h_before_incident"): {
             "items": [
                 {"at": "2025-12-31T23:48:00Z", "summary": "Deploy checkout v2.3.1", "source": "GitHub Actions", "seconds_before_incident_created": 720},
                 {"at": "2025-12-31T20:00:00Z", "summary": "Config: raise pool size", "seconds_before_incident_created": 14400},
             ],
             "truncated": False,
         },
-    ),
-    (("changes", "linked_to_incident"), {"items": [], "truncated": False}),
-    # responders and escalation, as recorded
-    (
-        ("responders", "notified"),
-        {"items": [{"at": "2026-01-01T00:01:00Z", "who": "Alice Smith", "summary": "Notified Alice Smith by phone."}], "truncated": False},
-    ),
-    (("responders", "assignment_events", "items"), [{"at": "2026-01-01T00:00:00Z", "assignees": ["Alice Smith"]}]),
-    (("responders", "acknowledge_events", "items"), [{"at": "2026-01-01T00:04:00Z", "by": "Alice Smith"}]),
-    (
-        ("escalation_policy",),
-        {
+        ("changes", "linked_to_incident"): {"items": [], "truncated": False},
+    },
+    "responders": {
+        ("responders", "notified"): {"items": [{"at": "2026-01-01T00:01:00Z", "who": "Alice Smith", "summary": "Notified Alice Smith by phone."}], "truncated": False},
+        ("responders", "assignment_events", "items"): [{"at": "2026-01-01T00:00:00Z", "assignees": ["Alice Smith"]}],
+        ("responders", "acknowledge_events", "items"): [{"at": "2026-01-01T00:04:00Z", "by": "Alice Smith"}],
+    },
+    "escalation": {
+        ("escalation_policy",): {
             "name": "Checkout EP",
             "levels": [
                 {"level": 1, "escalation_delay_in_minutes": 30, "targets": [{"name": "Alice Smith", "type": "user"}]},
@@ -203,60 +201,54 @@ HEALTHY = [
             "num_loops": 0,
             "service_acknowledgement_timeout_seconds": None,  # PagerDuty: never re-triggers
         },
-    ),
-    (("on_call_now", 1, "users", 0, "first_name"), "Bob"),
-    # timings
-    (("incident", "seconds_since_created"), 11700),
-    (("incident", "seconds_to_first_acknowledge"), 240),
-    (("incident", "escalation_count"), 0),
-    # dependencies and correlation; the incident itself is not "another" open incident
-    (
-        ("dependencies",),
-        {
+        ("on_call_now", 1, "users", 0, "first_name"): "Bob",
+    },
+    "timings": {
+        ("incident", "seconds_since_created"): 11700,
+        ("incident", "seconds_to_first_acknowledge"): 240,
+        ("incident", "escalation_count"): 0,
+    },
+    "dependencies and correlation": {
+        ("dependencies",): {
             "alert_sources": ["Datadog"],
             "depends_on": ["payments-db"],
             "depended_on_by": ["web-frontend"],
             "business_services_impacted": ["Online Store"],
             "truncated": False,
         },
-    ),
-    (
-        ("correlation", "other_open_incidents"),
-        {
+        # the incident itself is not listed as another open incident
+        ("correlation", "other_open_incidents"): {
             "items": [
                 {"number": 7, "title": "Search latency high", "service": {"id": "PSRCH", "name": "Search"}, "status": "triggered", "urgency": "high", "created_at": "2026-01-01T00:00:00Z", "seconds_since_created": 11700}
             ],
             "truncated": False,
         },
-    ),
-    (("links", 0), {"text": "PagerDuty incident", "href": "https://example.pagerduty.com/incidents/PINC001"}),
-    (("links", 1), {"text": "Checkout NPE runbook", "href": "https://runbooks/checkout-npe"}),
-    # investigation so far; the timeline leaves out notify, assign and status_update entries
-    (
-        ("investigation_so_far", "timeline", "items"),
-        [
+    },
+    "links": {
+        ("links", 0): {"text": "PagerDuty incident", "href": "https://example.pagerduty.com/incidents/PINC001"},
+        ("links", 1): {"text": "Checkout NPE runbook", "href": "https://runbooks/checkout-npe"},
+    },
+    "investigation so far": {
+        # the timeline leaves out notify, assign and status_update entries
+        ("investigation_so_far", "timeline", "items"): [
             {"at": "2026-01-01T00:00:00Z", "event": "trigger", "summary": "Triggered through the API.", "by": "Datadog"},
             {"at": "2026-01-01T00:04:00Z", "event": "acknowledge", "summary": "Acknowledged by Alice Smith.", "by": "Alice Smith"},
             {"at": "2026-01-01T00:20:00Z", "event": "annotate", "summary": "Note added by Alice Smith.", "by": "Alice Smith"},
         ],
-    ),
-    (
-        ("investigation_so_far", "notes"),
-        {"items": [{"at": "2026-01-01T00:20:00Z", "by": "Alice Smith", "content": "NPE started right after v2.3.1"}], "truncated": False, "total": 1},
-    ),
-    (
-        ("investigation_so_far", "status_updates", "items"),
-        [{"at": "2026-01-01T00:30:00Z", "by": "Alice Smith", "message": "Checkout degraded; rollback in progress."}],
-    ),
-    # nothing cut, and only the add-on the account lacks is unavailable
-    (("follow_ups",), []),
-    (("unavailable",), {"related_incidents": "related_incidents is not available on this PagerDuty account (402)."}),
-]
+        ("investigation_so_far", "notes"): {"items": [{"at": "2026-01-01T00:20:00Z", "by": "Alice Smith", "content": "NPE started right after v2.3.1"}], "truncated": False, "total": 1},
+        ("investigation_so_far", "status_updates", "items"): [{"at": "2026-01-01T00:30:00Z", "by": "Alice Smith", "message": "Checkout degraded; rollback in progress."}],
+    },
+    "nothing cut or missing": {
+        ("follow_ups",): [],
+        ("unavailable",): {"related_incidents": "related_incidents is not available on this PagerDuty account (402)."},
+    },
+}
 
 
-@pytest.mark.parametrize("path, expected", HEALTHY, ids=[".".join(map(str, path)) for path, _ in HEALTHY])
-def test_healthy_report(healthy, path, expected):
-    assert _at(healthy[0], path) == expected
+@pytest.mark.parametrize("checks", HEALTHY.values(), ids=HEALTHY.keys())
+def test_healthy_report(healthy, checks):
+    for path, expected in checks.items():
+        assert _at(healthy[0], path) == expected, path
 
 
 def test_stack_traces_are_found_in_payloads_and_deduplicated(healthy):
@@ -366,17 +358,19 @@ FAILED_SECTIONS = [
 ]
 
 
-FAILURES = {
-    "403": dict(status_code=403, json={"error": {"message": "Forbidden"}}),
-    "malformed": dict(status_code=200, text="<html>maintenance</html>"),
-}
+FORBIDDEN = dict(status_code=403, json={"error": {"message": "Forbidden"}})
+# The client turns any bad response into the same PagerDutyError, so one section is
+# enough to show a malformed body is handled like a refused request.
+MALFORMED = dict(status_code=200, text="<html>maintenance</html>")
+FAILURE_CASES = [pytest.param(*row, FORBIDDEN, id=row[0]) for row in FAILED_SECTIONS] + [
+    pytest.param(*next(row for row in FAILED_SECTIONS if row[0] == "policy"), MALFORMED, id="policy, malformed body"),
+]
 
 
-@pytest.mark.parametrize("failure", FAILURES)
-@pytest.mark.parametrize("section, path, fields", FAILED_SECTIONS, ids=[s[0] for s in FAILED_SECTIONS])
-def test_a_failed_section_is_marked_unavailable(api, client, section, path, fields, failure):
+@pytest.mark.parametrize("section, path, fields, response", FAILURE_CASES)
+def test_a_failed_section_is_marked_unavailable(api, client, section, path, fields, response):
     _mock(api)
-    api.get(path).respond(**FAILURES[failure])
+    api.get(path).respond(**response)
     r = reports.get_engineering_report(client, INC)
 
     assert r["incident"]["number"] == 1  # the rest of the report still loads
