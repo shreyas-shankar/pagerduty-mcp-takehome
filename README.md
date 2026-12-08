@@ -1,7 +1,167 @@
 # PagerDuty MCP server
 
-A small, read-only MCP server that answers two questions about a PagerDuty account:
-**who is on call** for a service, and **what is going on** with an incident.
+A small, read-only [MCP](https://modelcontextprotocol.io) server that lets an LLM answer
+questions about a PagerDuty account's on-call coverage and incidents, such as:
+
+- "Who's on call for the Payments service right now?"
+- "Are there any open high-urgency incidents, and has anyone acknowledged them?"
+- "What do I need to know to start investigating incident #6?"
+
+It gives the model six tools. Three answer the questions above: who is on call for a service
+(names and email, phone and SMS contacts), which incidents are open, and a single report on
+one incident with what an engineer needs to start investigating it. Three more help the model
+find a service and drill into an incident's full log or alert payloads. The tools only read
+from PagerDuty and return its data as it is. Interpreting that data is left to the model.
+
+## Installation and use
+
+### Requirements
+
+- Python 3.10 or later
+- A PagerDuty REST API key. A read-only key is enough.
+
+### Install and connect with the setup script
+
+On macOS or Linux, `setup.sh` does everything below in one step:
+
+```bash
+git clone <this repository>
+```
+
+```bash
+cd pagerduty-mcp-takehome
+```
+
+```bash
+./setup.sh
+```
+
+It checks for Python 3.10+, creates `.venv`, and installs the dependencies. Then it asks
+whether to connect Claude Code or Claude Desktop, asks for your API token (input is hidden),
+checks the token against PagerDuty, and registers the server:
+
+- **Claude Code**: added with `claude mcp add` at user scope, so it is available in every project.
+- **Claude Desktop**: added to `claude_desktop_config.json`. Other servers in the file are kept,
+  the old file is backed up to `.bak`, and the new file is readable only by you, because it holds
+  the token. Restart Claude Desktop afterwards.
+
+It can also run without questions:
+
+```bash
+PAGERDUTY_API_TOKEN=<your_token> ./setup.sh --client claude-code
+```
+
+`--client` takes `claude-code`, `claude-desktop` or `none` (install only). `--dev` also
+installs the test dependencies. `./setup.sh --help` lists every option. Running it again is
+safe: it reuses `.venv` and replaces the existing `pagerduty` entry.
+
+### Install and connect by hand
+
+```bash
+python3 -m venv .venv
+```
+
+```bash
+.venv/bin/pip install -r requirements.txt
+```
+
+An MCP client starts the server for you as a local process and talks to it over stdio. Give
+the client the **absolute** paths to the virtual environment's Python and to `server.py`, and
+set `PAGERDUTY_API_TOKEN` in the server's environment. Replace `/path/to/pagerduty-mcp-takehome`
+below with where you cloned the repository.
+
+**Claude Code**
+
+```bash
+claude mcp add pagerduty --scope user -e PAGERDUTY_API_TOKEN=<your_token> -- /path/to/pagerduty-mcp-takehome/.venv/bin/python /path/to/pagerduty-mcp-takehome/server.py
+```
+
+**Claude Desktop**: add this to `claude_desktop_config.json` (on macOS, in
+`~/Library/Application Support/Claude/`; on Windows, in `%APPDATA%\Claude\`), then restart
+Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "pagerduty": {
+      "command": "/path/to/pagerduty-mcp-takehome/.venv/bin/python",
+      "args": ["/path/to/pagerduty-mcp-takehome/server.py"],
+      "env": { "PAGERDUTY_API_TOKEN": "<your_token>" }
+    }
+  }
+}
+```
+
+Other MCP clients, such as Cursor, take the same command, arguments and environment variable.
+
+**Without an LLM**: the [MCP Inspector](https://github.com/modelcontextprotocol/inspector)
+(needs Node.js) lists the tools and lets you call them by hand:
+
+```bash
+npx @modelcontextprotocol/inspector -e PAGERDUTY_API_TOKEN=<your_token> .venv/bin/python server.py
+```
+
+### Use
+
+Ask the model questions in plain language, like the ones at the top of this page. Services can
+be named rather than given by ID, and incidents can be given by number (`6` or `#6`). If a
+service name matches several services, or none, the model gets the candidates and asks you
+which one you meant. The tools never change anything in PagerDuty: acknowledging, escalating
+and resolving stay with you.
+
+## How it works
+
+```mermaid
+flowchart LR
+    user([You])
+
+    subgraph machine["Your machine"]
+        subgraph client["MCP client: Claude Code, Claude Desktop, Cursor"]
+            llm["LLM"]
+        end
+
+        subgraph server["This MCP server: python server.py"]
+            entry["server.py<br/>tool schemas, errors for the model,<br/>25 s limit per call"]
+
+            subgraph tools["Tools"]
+                direction LR
+                t1["list_services"]
+                t2["get_oncall"]
+                t3["list_incidents"]
+                t4["get_engineering_report"]
+                t5["get_incident_timeline"]
+                t6["get_alert_details"]
+            end
+
+            http["client.py: PagerDutyClient<br/>auth, pagination, retries"]
+        end
+    end
+
+    subgraph pd["PagerDuty REST API"]
+        services["/services<br/>/service_dependencies<br/>/business_services"]
+        oncalls["/oncalls<br/>/escalation_policies"]
+        incidents["/incidents<br/>alerts, notes, log_entries,<br/>related incidents and changes"]
+    end
+
+    user -- "asks a question" --> llm
+    llm -- "MCP tool calls over stdio" --> entry
+    entry --> tools
+    tools --> http
+    http -- "HTTPS, read-only" --> services
+    http --> oncalls
+    http --> incidents
+```
+
+Where each tool's code lives, and the PagerDuty endpoints it reads:
+
+| Tool | Code | Reads |
+| --- | --- | --- |
+| `list_services` | `pagerduty_mcp/tools.py` | `/services` |
+| `get_oncall` | `pagerduty_mcp/tools.py` | `/services`, `/oncalls` (users and contact methods included) |
+| `list_incidents` | `pagerduty_mcp/tools.py` | `/incidents`, `/services` when filtering by service |
+| `get_engineering_report` | `pagerduty_mcp/reports.py` | The incident and its alerts, notes, log entries, related incidents and change events; `/oncalls`; the escalation policy; the service, its dependencies and its recent change events; other open incidents. These run in parallel. |
+| `get_incident_timeline` | `pagerduty_mcp/incidents.py` | `/incidents/:id/log_entries` |
+| `get_alert_details` | `pagerduty_mcp/incidents.py` | `/incidents/:id/alerts` |
 
 ## Tools
 
@@ -63,21 +223,6 @@ Two tools were set aside to keep the set focused:
 - **Similar past incidents.** Its best data source (PagerDuty's past-incidents API) needs
   the AIOps add-on, and "recent incidents on the same service" is already available from
   `list_incidents`.
-
-## Running
-
-Python 3.10+:
-
-```bash
-pip install -r requirements.txt
-```
-
-```bash
-npx @modelcontextprotocol/inspector -e PAGERDUTY_API_TOKEN=<your_token> python server.py
-```
-
-To use it from an MCP client (Claude Code, Claude Desktop, Cursor), configure the client to
-run `python server.py` with `PAGERDUTY_API_TOKEN` set in its environment.
 
 ## Tests
 
