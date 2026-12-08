@@ -71,35 +71,26 @@ def to_utc(ts: str | None) -> str | None:
     return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def humanize_duration(seconds: float) -> str:
-    """3725 -> '1h 2m'; 90000 -> '1d 1h'; 45 -> '<1m'."""
-    seconds = max(0, int(seconds))
-    if seconds < 60:
-        return "<1m"
-    days, rem = divmod(seconds, 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes = rem // 60
-    if days:
-        return f"{days}d {hours}h"
-    if hours:
-        return f"{hours}h {minutes}m"
-    return f"{minutes}m"
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
 
 
-def seconds_between(start: str | None, end: str | None) -> float | None:
-    a, b = _parse_ts(start), _parse_ts(end)
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def seconds_between(start: str | datetime | None, end: str | datetime | None) -> int | None:
+    """Exact whole seconds from `start` to `end` (PagerDuty timestamps or datetimes).
+
+    This is the only arithmetic the tools do: subtraction of timestamps the API
+    returned (or of "now", reported alongside as `as_of`). No rounding to
+    minutes, no estimates.
+    """
+    a = start if isinstance(start, datetime) else _parse_ts(start)
+    b = end if isinstance(end, datetime) else _parse_ts(end)
     if a is None or b is None:
         return None
-    return (b - a).total_seconds()
-
-
-def humanize_age(ts: str | None, now: datetime | None = None) -> str | None:
-    """'2024-01-01T00:00:00Z' -> '3h 12m ago' style relative age."""
-    start = _parse_ts(ts)
-    if start is None:
-        return None
-    now = now or datetime.now(timezone.utc)
-    return humanize_duration((now - start).total_seconds()) + " ago"
+    return int((b - a).total_seconds())
 
 
 def _ref(obj: dict[str, Any] | None) -> dict[str, str] | None:
@@ -127,9 +118,11 @@ def _contact_methods(user: dict[str, Any]) -> dict[str, list[str]]:
 
 
 def _person(user: dict[str, Any]) -> dict[str, Any]:
-    first, last = split_name(user.get("name") or user.get("summary") or "")
+    name = user.get("name") or user.get("summary") or ""
+    first, last = split_name(name)
     return {
         "id": user.get("id"),
+        "name": name,  # PagerDuty's only name field; first/last are split from it
         "first_name": first,
         "last_name": last,
         "contact_methods": _contact_methods(user),
@@ -225,15 +218,16 @@ def get_oncall(client: PagerDutyClient, service: str) -> dict[str, Any]:
         "escalation_policy": _ref(policy),
         "on_call": _oncall_for_policy(client, policy["id"]) if policy.get("id") else [],
     }
-    if not result["on_call"]:
-        result["note"] = (
-            "Nobody is currently on call for this service's escalation policy "
-            "(e.g. its schedule has no one assigned right now). Incidents would not page anyone."
-        )
     return result
 
 
 def _incident_summary(inc: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
+    """Incident fields as PagerDuty returns them, plus exact elapsed seconds.
+
+    `seconds_since_created` is `now` minus created_at (only when `now` is given;
+    callers report `now` as `as_of`); `seconds_to_resolve` is resolved_at minus
+    created_at.
+    """
     return {
         "id": inc["id"],
         "number": inc.get("incident_number"),
@@ -242,8 +236,10 @@ def _incident_summary(inc: dict[str, Any], now: datetime | None = None) -> dict[
         "urgency": inc.get("urgency"),
         "priority": (inc.get("priority") or {}).get("summary"),
         "service": _ref(inc.get("service")),
-        "created_at": inc.get("created_at"),
-        "age": humanize_age(inc.get("created_at"), now),
+        "created_at": to_utc(inc.get("created_at")),
+        "seconds_since_created": seconds_between(inc.get("created_at"), now) if now else None,
+        "resolved_at": to_utc(inc.get("resolved_at")),
+        "seconds_to_resolve": seconds_between(inc.get("created_at"), inc.get("resolved_at")),
         "assigned_to": [a["assignee"]["summary"] for a in inc.get("assignments") or [] if a.get("assignee")],
         "acknowledged_by": [
             {"name": a["acknowledger"].get("summary"), "at": a.get("at")}
@@ -262,6 +258,7 @@ def list_incidents(
     limit: int = 25,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    now = now or now_utc()
     if status not in _STATUS_FILTERS:
         raise ToolInputError(f"status must be one of {', '.join(_STATUS_FILTERS)}")
     limit = max(1, min(limit, 100))
@@ -286,8 +283,9 @@ def list_incidents(
     truncated = len(incidents) > limit
     incidents = incidents[:limit]
     return {
+        "as_of": iso(now),
         "filters": filters,
         "count": len(incidents),
         "truncated": truncated,
-        "incidents": [_incident_summary(i, now) for i in incidents],
+        "incidents": [{k: v for k, v in _incident_summary(i, now).items() if v is not None} for i in incidents],
     }

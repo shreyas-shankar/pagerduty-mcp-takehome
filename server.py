@@ -44,12 +44,15 @@ mcp = MCPServer(
         "they want to see similar past incidents. Only call get_executive_overview or "
         "find_similar_incidents if they say yes. If the user is a manager or executive, or asks about "
         "impact or status rather than technical cause, use get_executive_overview instead. "
-        "When the user asks what to do next about an incident, answer from the `next_steps` of the "
-        "report that fits them: get_engineering_report for someone responding to or debugging it, "
-        "get_executive_overview for someone managing it or reporting on it. If you can't tell which, "
-        "ask whether they are responding to the incident or managing it. Present the steps in order "
-        "with their `why`; don't invent steps the data doesn't support. These tools are read-only: "
-        "you can recommend acknowledging or resolving, but the user must do it in PagerDuty."
+        "The tools return PagerDuty data only: they do not rank causes, predict escalations or "
+        "recommend actions. That reasoning is yours. The only calculations are exact timestamp "
+        "subtractions in whole seconds (fields ending in `_seconds`, measured against `as_of` where "
+        "relevant); convert them to human units yourself. When the user asks what to do next, "
+        "reason from the data (status, responders and acknowledgements, the escalation policy and its "
+        "delays, timestamps, changes before the incident, errors and stack traces, notes, links) and make "
+        "clear which parts are your inference and which are PagerDuty facts. If it matters, ask whether "
+        "the user is responding to the incident or managing it. These tools are read-only: the user must "
+        "acknowledge, escalate or resolve in PagerDuty."
     ),
 )
 
@@ -100,8 +103,9 @@ def get_oncall(service: str) -> dict[str, Any]:
     `service` may be a service name (e.g. "Widget Pro Beta") or ID. Returns the
     service's escalation policy and the on-call people grouped by escalation level
     (level 1 is paged first). Each person has first_name, last_name and
-    contact_methods (email / phone / sms), plus when their on-call shift ends.
-    If nobody is on call, a `note` says so.
+    contact_methods (email / phone / sms), plus when their on-call shift ends. `name` is
+    PagerDuty's single name field; first_name/last_name are split from it at the first space.
+    An empty `on_call` list means PagerDuty reports nobody on call for the policy.
     """
     return tools.get_oncall(get_client(), service)
 
@@ -123,8 +127,10 @@ def list_incidents(
     - urgency: "high" or "low" (optional)
     - limit: max incidents to return (1-100, default 25); `truncated` is true if there were more
 
-    Each incident includes its number, title, service, urgency, priority, age, who it
-    is assigned to, and `acknowledged_by` (empty list = nobody has acknowledged it).
+    Each incident includes its number, title, service, urgency, priority, created_at (UTC),
+    seconds_since_created (relative to the top-level `as_of`), resolved_at and
+    seconds_to_resolve when resolved, who it is assigned to, and `acknowledged_by`
+    (empty list = nobody has acknowledged it).
     """
     return tools.list_incidents(get_client(), service, status, urgency, limit)
 
@@ -134,22 +140,26 @@ def list_incidents(
 def get_engineering_report(incident: str) -> dict[str, Any]:
     """Technical report for an engineer finding the ROOT CAUSE of an incident. Use this first.
 
-    `incident` is the incident number (e.g. "6" or "#6") or its ID. Returns:
-    - headline: one-sentence technical summary (start your answer from it)
-    - next_steps: ordered actions for a responder, each with `why` (the evidence) and
-      sometimes a `link`. Use these to answer "what should I do next?"
-    - responders: who it's assigned to, who acknowledged, who was paged (how and when)
-    - escalation: the policy's levels, the current level, and whether/when PagerDuty
-      will escalate on its own (`summary` says it in one sentence)
-    - failure: the failing service and components/hosts, the original trigger details,
-      error messages and STACK TRACES extracted from alert payloads, and other key details
-    - alerts: each alert's summary, severity, source and dedup key
-    - changes: deploys/config changes linked to the incident, and those on the service
-      in the 24h before it started (with how long before)
-    - dependencies: what the service depends on, what depends on it, alert sources
-    - correlation: incidents PagerDuty considers related, and other open incidents right now
-    - investigation_so_far: responder notes and a technical timeline
-    - links (runbooks, dashboards, incident page) and escalate_to (on-call with contacts)
+    `incident` is the incident number (e.g. "6" or "#6") or its ID. All data comes from the
+    PagerDuty API (timestamps in UTC); nothing is estimated or recommended. The only
+    calculations are exact elapsed seconds between timestamps (`as_of` is "now"). Returns:
+    - incident: status, urgency, priority, created/last-changed/resolved timestamps,
+      seconds_since_created, seconds_to_resolve, seconds_to_first_acknowledge,
+      escalation_count (the last two only when the full log was fetched), alert counts
+    - responders: assigned_to, acknowledged_by, notified (PagerDuty's notification log
+      entries), plus assignment and acknowledge events from the log
+    - escalation_policy: levels with escalation_delay_in_minutes and targets, num_loops,
+      and the service's acknowledgement timeout
+    - on_call_now: who is on call for the policy, by level, with email/phone/SMS
+    - failure: service, sources (hosts/components from alert CEF fields), the trigger event,
+      error messages and STACK TRACES found in the trigger and alert payloads, other key fields
+    - alerts: each alert's summary, severity, status, source, created_at and dedup key
+    - changes: change events PagerDuty linked to the incident, and change events on the
+      service in the 24h before it was created (with seconds_before_incident_created)
+    - dependencies: what the service depends on, what depends on it, business services, alert sources
+    - correlation: incidents PagerDuty's related_incidents API returns, and other open incidents
+    - investigation_so_far: notes, status updates and the technical log events, oldest first
+    - links: runbooks/dashboards from alert and trigger contexts, the incident page, conference bridge
     - follow_ups: questions to ask the user next (executive overview, similar incidents)
     """
     return reports.get_engineering_report(get_client(), incident)
@@ -158,17 +168,20 @@ def get_engineering_report(incident: str) -> dict[str, Any]:
 @mcp.tool()
 @pd_errors_to_tool_errors
 def get_executive_overview(incident: str) -> dict[str, Any]:
-    """Non-technical overview of an incident for an executive or manager: impact, status, next steps.
+    """Non-technical data about an incident for an executive or manager: status, impact, response.
 
-    `incident` is the incident number (e.g. "6" or "#6") or its ID. Returns:
-    - headline: one sentence covering severity, state and business impact
-    - status: open/acknowledged/resolved, how long, time to acknowledge, who resolved it
-    - impact: urgency, priority, affected service and business services, customer-facing or not
-    - response: owners, who acknowledged, who was paged, escalations, teams, and
-      escalation_outlook (whether PagerDuty will page anyone else on its own)
-    - latest_update: the most recent stakeholder status update (or responder note)
-    - key_events: milestones only
-    - next_steps: concrete, rule-based actions (e.g. nobody has acknowledged; schedule a postmortem)
+    `incident` is the incident number (e.g. "6" or "#6") or its ID. All data comes from the
+    PagerDuty API (timestamps in UTC); nothing is estimated or recommended. The only
+    calculations are exact elapsed seconds between timestamps (`as_of` is "now"). Returns:
+    - status: PagerDuty status, created / last changed (and by whom) / resolved timestamps,
+      seconds_since_created, seconds_to_resolve, seconds_to_first_acknowledge and
+      escalation_count (the last two only when the full log was fetched)
+    - impact: urgency, priority and its description, incident type, service and its
+      description, business services that depend on it
+    - response: assigned_to, acknowledged_by, notified, assignment and acknowledge events,
+      teams, the escalation policy (levels, delays, num_loops) and who is on call
+    - status_updates and notes, oldest first
+    - key_events: trigger, acknowledge, escalate, priority/urgency changes, resolve, reopen
     Contains no stack traces or alert payloads; use get_engineering_report for those.
     """
     return reports.get_executive_overview(get_client(), incident)
@@ -207,9 +220,9 @@ def find_similar_incidents(incident: str, limit: int = 5) -> dict[str, Any]:
     Only call this after the user has said they want to see similar past incidents.
     Returns PagerDuty's own similarity matches and how often this kind of incident occurs
     (when the account has PagerDuty AIOps), plus the most recent incidents on the same
-    service. `limit` is per list (1-20). The top few resolved matches include
-    `how_it_was_resolved` (resolver, resolution notes, last status update): use it to
-    suggest what fixed it last time.
+    service. `limit` is per list (1-20). The top few resolved matches include a
+    `resolution_record`: who resolved it and when, its notes and its status updates,
+    as recorded in PagerDuty.
     """
     return incidents.find_similar_incidents(get_client(), incident, limit)
 

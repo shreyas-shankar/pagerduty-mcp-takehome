@@ -27,11 +27,12 @@ def test_split_name(full, expected):
     assert tools.split_name(full) == expected
 
 
-def test_humanize_age():
-    assert tools.humanize_age("2026-01-01T00:00:00Z", NOW) == "3h 15m ago"
-    assert tools.humanize_age("2025-12-30T00:00:00Z", NOW) == "2d 3h ago"
-    assert tools.humanize_age("2026-01-01T03:10:00Z", NOW) == "5m ago"
-    assert tools.humanize_age(None, NOW) is None
+def test_seconds_between_is_exact():
+    assert tools.seconds_between("2026-01-01T00:00:00Z", NOW) == 11700
+    assert tools.seconds_between("2026-01-01T00:00:00Z", "2026-01-01T00:00:59Z") == 59  # no rounding to minutes
+    # Mixed offsets: same instant, zero seconds apart.
+    assert tools.seconds_between("2025-12-31T16:00:00-08:00", "2026-01-01T00:00:00Z") == 0
+    assert tools.seconds_between(None, NOW) is None
 
 
 # ------------------------------------------------------- service resolution
@@ -121,6 +122,7 @@ def test_get_oncall_groups_by_level_with_contact_methods(api, client):
 
     level1 = result["on_call"][0]["users"]
     assert len(level1) == 1
+    assert level1[0]["name"] == "Alice Smith"
     assert level1[0]["first_name"] == "Alice"
     assert level1[0]["last_name"] == "Smith"
     assert level1[0]["contact_methods"] == {
@@ -143,7 +145,7 @@ def test_get_oncall_reports_when_nobody_is_on_call(api, client):
     api.get("/oncalls").respond(json=page("oncalls", []))
     result = tools.get_oncall(client, "Checkout")
     assert result["on_call"] == []
-    assert "Nobody is currently on call" in result["note"]
+    assert "note" not in result  # an empty list is PagerDuty's answer; no interpretation added
 
 
 # ---------------------------------------------------------------- incidents
@@ -157,7 +159,10 @@ def test_list_incidents_defaults_to_open_across_all_time(api, client):
     # Regression: without date_range=all, open incidents older than ~30 days are silently dropped.
     assert params["date_range"] == "all"
     assert params["sort_by"] == "created_at:desc"
-    assert result == {"filters": {"status": "open"}, "count": 0, "truncated": False, "incidents": []}
+    assert result["filters"] == {"status": "open"}
+    assert result["count"] == 0
+    assert result["incidents"] == []
+    assert result["as_of"]
 
 
 def test_list_incidents_filters_and_summarizes(api, client):
@@ -184,7 +189,8 @@ def test_list_incidents_filters_and_summarizes(api, client):
     assert first["priority"] == "P1"
     assert first["assigned_to"] == ["Alice Smith"]
     assert first["acknowledged_by"] == [{"name": "Alice Smith", "at": "2026-01-01T00:05:00Z"}]
-    assert first["age"] == "3h 15m ago"
+    assert first["seconds_since_created"] == 11700  # 3h15m, relative to as_of
+    assert result["as_of"] == "2026-01-01T03:15:00Z"
     assert second["acknowledged_by"] == []
 
 

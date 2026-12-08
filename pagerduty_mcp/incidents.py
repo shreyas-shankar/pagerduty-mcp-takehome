@@ -11,13 +11,11 @@ tell the agent when to use them.
 from __future__ import annotations
 
 import json
-import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from typing import Any, Callable
 
 from .client import NotFoundError, PagerDutyClient, PagerDutyError
-from .tools import ToolInputError, _incident_summary, _ref, humanize_age, to_utc
+from .tools import ToolInputError, _incident_summary, _ref, to_utc
 
 MAX_LOG_ENTRIES = 100  # log entries fetched for a report
 MAX_DETAIL_CHARS = 1500  # trigger details in a report
@@ -94,9 +92,6 @@ def _oldest_first(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(reversed(entries))
 
 
-_NOTIFIED_BY = re.compile(r"\bby ([\w\s-]+?)\.?$")
-
-
 def _log_event(entry: dict[str, Any]) -> dict[str, Any]:
     event = {
         "at": to_utc(entry.get("created_at")),
@@ -116,12 +111,11 @@ def _notified(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for e in _oldest_first(entries):
         if e.get("type") != "notify_log_entry":
             continue
-        match = _NOTIFIED_BY.search(e.get("summary") or "")
         out.append(
             {
                 "at": to_utc(e.get("created_at")),
                 "who": (e.get("user") or {}).get("summary"),
-                "how": match.group(1).strip() if match else None,
+                "summary": e.get("summary"),
             }
         )
     return sorted(out, key=lambda n: n["at"] or "")
@@ -241,14 +235,14 @@ def get_alert_details(client: PagerDutyClient, incident: str, alert_id: str | No
     }
     if not out:
         result["note"] = (
-            "This incident has no alerts (e.g. it was created manually). "
-            "Its original details are in failure.trigger_details of get_engineering_report."
+            "PagerDuty returned no alerts for this incident. "
+            "Its trigger details are in failure.trigger_details of get_engineering_report."
         )
     return result
 
 
 def find_similar_incidents(
-    client: PagerDutyClient, incident: str, limit: int = 5, now: datetime | None = None
+    client: PagerDutyClient, incident: str, limit: int = 5
 ) -> dict[str, Any]:
     inc = fetch_incident(client, incident)
     inc_id = inc["id"]
@@ -304,35 +298,37 @@ def find_similar_incidents(
                 "id": (p.get("incident") or {}).get("id"),
                 "title": (p.get("incident") or {}).get("title") or (p.get("incident") or {}).get("summary"),
                 "created_at": to_utc((p.get("incident") or {}).get("created_at")),
-                "age": humanize_age((p.get("incident") or {}).get("created_at"), now),
                 "score": p.get("score"),
             }
             for p in past
         ]
     if recent is not None:
         result["recent_on_same_service"] = [
-            {k: v for k, v in _incident_summary(i, now).items() if k in ("id", "number", "title", "status", "urgency", "created_at", "age", "url")}
+            {k: v for k, v in _incident_summary(i).items() if k in ("id", "number", "title", "status", "urgency", "created_at", "resolved_at", "seconds_to_resolve", "url")}
             for i in recent
             if i["id"] != inc_id
         ][:limit]
+        result["recent_on_same_service"] = [
+            {k: v for k, v in i.items() if v is not None} for i in result["recent_on_same_service"]
+        ]
     _attach_past_fixes(client, result, sections.warnings)
-    if not result.get("similar_by_pagerduty") and not result.get("recent_on_same_service"):
-        result["note"] = "No similar or earlier incidents found for this service."
-    else:
-        result["note"] = (
-            "similar_by_pagerduty is PagerDuty's content-based match (needs the AIOps add-on); "
-            "recent_on_same_service is simply the latest incidents on the same service."
-        )
+    result["note"] = (
+        "similar_by_pagerduty comes from PagerDuty's past_incidents API (AIOps add-on); "
+        "recent_on_same_service is the latest incidents on the same service."
+    )
     if sections.warnings:
         result["warnings"] = sections.warnings
     return result
 
 
 MAX_PAST_FIXES = 3
+MAX_PAST_NOTES = 5
 
 
 def _attach_past_fixes(client: PagerDutyClient, result: dict[str, Any], warnings: list[str]) -> None:
-    """Add `how_it_was_resolved` to the top few past incidents: "what fixed it last time?".
+    """Add the resolve event, notes and status updates of the top few past incidents.
+
+    This is PagerDuty data only; the model decides what (if anything) fixed it.
 
     PagerDuty's own matches come first, then resolved incidents on the same service.
     Each costs two requests (notes, log), run in parallel.
@@ -367,18 +363,20 @@ def _attach_past_fixes(client: PagerDutyClient, result: dict[str, Any], warnings
         events = sorted(_oldest_first(log or []), key=lambda e: to_utc(e.get("created_at")) or "")
         resolve = next((e for e in reversed(events) if (e.get("type") or "").startswith("resolve")), None)
         ordered_notes = sorted(notes or [], key=lambda n: to_utc(n.get("created_at")) or "")
-        # Prefer explicit resolution notes; otherwise the last few notes tell the story.
-        resolution_notes = [n for n in ordered_notes if (n.get("content") or "").lower().startswith("resolution")]
-        chosen = resolution_notes or ordered_notes[-3:]
-        updates = [e.get("message") for e in events if e.get("type") == "status_update_log_entry" and e.get("message")]
+        updates = [
+            {"at": to_utc(e.get("created_at")), "message": e.get("message")}
+            for e in events
+            if e.get("type") == "status_update_log_entry" and e.get("message")
+        ]
         fix = {
             "resolved_by": ((resolve or {}).get("agent") or {}).get("summary"),
             "resolved_at": to_utc((resolve or {}).get("created_at")),
             "notes": [
-                {"by": (n.get("user") or {}).get("summary"), "content": _trim(n.get("content"), 500)} for n in chosen
+                {"at": to_utc(n.get("created_at")), "by": (n.get("user") or {}).get("summary"), "content": _trim(n.get("content"), 500)}
+                for n in ordered_notes[-MAX_PAST_NOTES:]
             ],
-            "last_status_update": updates[-1] if updates else None,
+            "status_updates": updates[-MAX_PAST_NOTES:],
         }
         fix = {k: v for k, v in fix.items() if v not in (None, [])}
         if fix:
-            item["how_it_was_resolved"] = fix
+            item["resolution_record"] = fix

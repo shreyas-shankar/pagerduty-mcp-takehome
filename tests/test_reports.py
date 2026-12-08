@@ -1,5 +1,8 @@
 """Engineering report and executive overview, against a realistic incident:
-a checkout service throwing NullPointerExceptions 12 minutes after a deploy."""
+a checkout service throwing NullPointerExceptions 12 minutes after a deploy.
+
+The reports must return PagerDuty data only: nothing estimated, inferred or
+recommended (see test_reports_contain_no_derived_fields)."""
 
 import json
 from datetime import datetime, timezone
@@ -10,8 +13,8 @@ from pagerduty_mcp import reports
 
 from .conftest import incident, oncall, page, user
 
-NOW = datetime(2026, 1, 1, 3, 15, tzinfo=timezone.utc)  # 3h15m after the incident started
 INC = "PINC001"
+NOW = datetime(2026, 1, 1, 3, 15, tzinfo=timezone.utc)  # "as_of" for exact elapsed seconds
 
 JAVA_TRACE = (
     "java.lang.NullPointerException: Cannot invoke \"User.getCart()\" because \"user\" is null\n"
@@ -139,7 +142,7 @@ def _mock(api, *, inc=None, log=None, oncall_levels=None, service_changes=None, 
 
 def test_engineering_report_extracts_stack_traces_and_errors(api, client):
     _mock(api)
-    r = reports.get_engineering_report(client, INC, now=NOW)
+    r = reports.get_engineering_report(client, INC)
 
     traces = r["failure"]["stack_traces"]
     # Python trace from the trigger, Java trace from inside a JSON log line; the
@@ -150,25 +153,41 @@ def test_engineering_report_extracts_stack_traces_and_errors(api, client):
     assert r["failure"]["sources"] == ["checkout-7f9c", "CartService"]
     assert r["failure"]["key_details"]["region"] == "us-east-1"
     assert r["failure"]["service"]["name"] == "Checkout"
+    assert r["failure"]["trigger"]["source"] == "api"
 
 
-def test_engineering_report_flags_the_change_just_before_the_incident(api, client):
+def test_engineering_report_lists_changes_with_exact_offsets(api, client):
     changes_route = _mock(api)
     r = reports.get_engineering_report(client, INC, now=NOW)
 
     params = changes_route.calls.last.request.url.params
-    assert params["since"] == "2025-12-31T00:00:00Z"  # 24h lookback
+    assert params["since"] == "2025-12-31T00:00:00Z"  # 24h before the incident was created
     assert params["until"] == "2026-01-01T00:00:00Z"
-    before = r["changes"]["on_service_before_incident"]
-    assert before[0] == {"at": "2025-12-31T23:48:00Z", "summary": "Deploy checkout v2.3.1", "source": "GitHub Actions", "before_incident": "12m"}
-    assert 'Change "Deploy checkout v2.3.1" landed 12m before it started.' in r["headline"]
+    # Newest first, with exact seconds before the incident; no "suspect" flag.
+    assert r["changes"]["on_service_in_24h_before_incident"] == [
+        {"at": "2025-12-31T23:48:00Z", "summary": "Deploy checkout v2.3.1", "source": "GitHub Actions", "seconds_before_incident_created": 720},
+        {"at": "2025-12-31T20:00:00Z", "summary": "Config: raise pool size", "seconds_before_incident_created": 14400},
+    ]
 
 
-def test_engineering_report_old_changes_are_listed_but_not_flagged(api, client):
-    _mock(api, service_changes=[{"timestamp": "2025-12-31T20:00:00Z", "summary": "Config: raise pool size"}])
-    r = reports.get_engineering_report(client, INC, now=NOW)
-    assert r["changes"]["on_service_before_incident"][0]["before_incident"] == "4h 0m"
-    assert "landed" not in r["headline"]
+def test_engineering_report_responders_and_escalation_policy_as_recorded(api, client):
+    _mock(api)
+    r = reports.get_engineering_report(client, INC)
+
+    assert r["responders"]["notified"] == [
+        {"at": "2026-01-01T00:01:00Z", "who": "Alice Smith", "summary": "Notified Alice Smith by phone."}
+    ]
+    assert r["responders"]["assignment_events"] == [{"at": "2026-01-01T00:00:00Z", "assignees": ["Alice Smith"]}]
+    assert r["responders"]["acknowledge_events"] == [{"at": "2026-01-01T00:04:00Z", "by": "Alice Smith"}]
+    assert r["escalation_policy"] == {
+        "name": "Checkout EP",
+        "levels": [
+            {"level": 1, "escalation_delay_in_minutes": 30, "targets": [{"name": "Alice Smith", "type": "user"}]},
+            {"level": 2, "escalation_delay_in_minutes": 30, "targets": [{"name": "Payments secondary", "type": "schedule"}]},
+        ],
+        "num_loops": 0,
+    }
+    assert r["on_call_now"][1]["users"][0]["first_name"] == "Bob"
 
 
 def test_engineering_report_dependencies_correlation_and_links(api, client):
@@ -182,277 +201,169 @@ def test_engineering_report_dependencies_correlation_and_links(api, client):
         "business_services_impacted": ["Online Store"],
     }
     # The incident itself is not listed as "another" open incident; AIOps 402 is silent.
-    assert r["correlation"] == {"other_open_incidents": [{"number": 7, "title": "Search latency high", "service": {"id": "PSRCH", "name": "Search"}, "status": "triggered", "urgency": "high", "age": "3h 15m ago"}]}
+    assert r["correlation"] == {
+        "other_open_incidents": [
+            {"number": 7, "title": "Search latency high", "service": {"id": "PSRCH", "name": "Search"}, "status": "triggered", "urgency": "high", "created_at": "2026-01-01T00:00:00Z", "seconds_since_created": 11700}
+        ]
+    }
+    assert r["links"][0] == {"text": "PagerDuty incident", "href": "https://example.pagerduty.com/incidents/PINC001"}
     assert {"text": "Checkout NPE runbook", "href": "https://runbooks/checkout-npe"} in r["links"]
-    assert r["escalate_to"][1]["users"][0]["first_name"] == "Bob"
     assert "warnings" not in r
 
 
-def test_engineering_report_timeline_is_technical_only(api, client):
+def test_engineering_report_investigation_so_far(api, client):
     _mock(api)
-    r = reports.get_engineering_report(client, INC, now=NOW)
-    events = [e["event"] for e in r["investigation_so_far"]["timeline"]]
-    assert events == ["trigger", "acknowledge", "annotate"]  # no notify/assign/status_update noise
-    assert r["investigation_so_far"]["notes"][0]["at"] == "2026-01-01T00:20:00Z"
+    r = reports.get_engineering_report(client, INC)["investigation_so_far"]
+    assert [e["event"] for e in r["timeline"]] == ["trigger", "acknowledge", "annotate"]  # no notify/assign/status_update
+    assert r["notes"] == [{"at": "2026-01-01T00:20:00Z", "by": "Alice Smith", "content": "NPE started right after v2.3.1"}]
+    assert r["status_updates"] == [{"at": "2026-01-01T00:30:00Z", "by": "Alice Smith", "message": "Checkout degraded; rollback in progress."}]
 
 
-def test_engineering_report_headline_and_follow_ups(api, client):
+def test_engineering_report_follow_ups(api, client):
     _mock(api)
-    r = reports.get_engineering_report(client, INC, now=NOW)
-    assert r["headline"].startswith('#1 "Checkout is down" on Checkout: TRIGGERED, high urgency, opened 3h 15m ago. 2 stack traces found.')
-    assert r["headline"].endswith("1 other incident is open right now.")
-    # The executive overview is offered first, then similar incidents.
-    assert r["follow_ups"][0] == reports.EXEC_OVERVIEW_FOLLOW_UP
+    r = reports.get_engineering_report(client, INC)
+    assert r["follow_ups"] == [reports.EXEC_OVERVIEW_FOLLOW_UP, reports.SIMILAR_INCIDENTS_FOLLOW_UP]
     assert "Would you like an executive overview" in r["follow_ups"][0]
-    assert r["follow_ups"][1] == reports.SIMILAR_INCIDENTS_FOLLOW_UP
 
 
 def test_engineering_report_truncates_huge_traces_and_points_to_alert_details(api, client):
     huge = JAVA_TRACE + "\n" + "\n".join(f"\tat com.shop.Frame{i}.call(Frame.java:{i})" for i in range(400))
     _mock(api, alerts=[_alert("A1", "boom", {"stack_trace": huge})])
-    r = reports.get_engineering_report(client, INC, now=NOW)
+    r = reports.get_engineering_report(client, INC)
     trace = r["failure"]["stack_traces"][-1]["text"]
     assert trace.startswith("java.lang.NullPointerException")  # top frames kept
     assert "[truncated" in trace
     assert any("get_alert_details" in f for f in r["follow_ups"])
 
 
-def test_engineering_report_without_alerts_points_to_trigger_details(api, client):
+def test_engineering_report_without_alerts_still_has_the_trigger(api, client):
     inc = _incident(first_trigger_log_entry={"channel": {"type": "web_trigger", "details": "Something broke"}})
     _mock(api, inc=inc, alerts=[])
-    r = reports.get_engineering_report(client, INC, now=NOW)
-    assert "No alerts or stack traces attached; see failure.trigger_details." in r["headline"]
-    assert r["failure"]["trigger_details"] == "Something broke"
+    r = reports.get_engineering_report(client, INC)
+    assert r["failure"]["trigger"] == {"source": "web_trigger", "details": "Something broke"}
+    assert "alerts" not in r
 
 
 # ------------------------------------------------------- executive overview
 
 
-def test_exec_overview_open_and_unacknowledged(api, client):
-    log = [e for e in LOG if e["type"] in ("notify_log_entry", "assign_log_entry", "trigger_log_entry")]
-    _mock(api, log=log)
+def test_exec_overview_returns_status_impact_and_response(api, client):
+    _mock(api)
     o = reports.get_executive_overview(client, INC, now=NOW)
 
-    assert o["headline"] == (
-        '#1 "Checkout is down" (high urgency, P1) is OPEN and NOT acknowledged '
-        "(open 3h 15m; 1 person paged). Impacts Online Store."
-    )
-    assert o["status"] == {"state": "open, not acknowledged", "opened_at": "2026-01-01T00:00:00Z", "open_for": "3h 15m"}
-    assert o["impact"]["business_services_impacted"] == ["Online Store"]
-    assert o["impact"]["customer_facing"] is True
-    assert o["impact"]["priority_meaning"] == "Urgent"
-    assert o["next_steps"] == [
-        "Nobody has acknowledged it yet. Alice Smith was paged (3h 14m ago); confirm someone is responding.",
-        # Level 1's 30 minutes ran out long ago, and the log shows no escalation.
-        "Escalation to level 2 (Payments secondary (schedule)) was due 2h 45m ago but no escalation "
-        "is recorded; escalate manually.",
-        "No stakeholder status update has been posted yet; ask the owner for one.",
-    ]
+    assert o["as_of"] == "2026-01-01T03:15:00Z"
+    assert o["incident"] == {"id": INC, "number": 1, "title": "Checkout is down", "url": "https://example.pagerduty.com/incidents/PINC001"}
+    assert o["status"] == {
+        "status": "triggered",
+        "created_at": "2026-01-01T00:00:00Z",
+        "seconds_since_created": 11700,
+        "seconds_to_first_acknowledge": 240,
+        "escalation_count": 0,
+    }
+    assert o["impact"] == {
+        "urgency": "high",
+        "priority": "P1",
+        "priority_description": "Urgent",
+        "incident_type": "incident_default",
+        "service": "Checkout",
+        "service_description": "Takes customer payments",
+        "business_services_impacted": ["Online Store"],
+    }
+    assert o["response"]["teams"] == ["Payments"]
+    assert o["response"]["on_call_now"] == [{"level": 1, "people": ["Alice Smith"]}, {"level": 2, "people": ["Bob Jones"]}]
+    assert o["response"]["escalation_policy"]["levels"][1]["targets"] == [{"name": "Payments secondary", "type": "schedule"}]
+    assert o["status_updates"] == [{"at": "2026-01-01T00:30:00Z", "by": "Alice Smith", "message": "Checkout degraded; rollback in progress."}]
+    assert [e["event"] for e in o["key_events"]] == ["trigger", "acknowledge"]
+    assert o["follow_ups"] == [reports.ENGINEERING_FOLLOW_UP]
 
 
 def test_exec_overview_has_no_technical_payloads(api, client):
     _mock(api)
-    o = reports.get_executive_overview(client, INC, now=NOW)
-    text = json.dumps(o)
+    text = json.dumps(reports.get_executive_overview(client, INC))
     assert "NullPointerException" not in text
     assert "Traceback" not in text
     assert "CartService.java" not in text  # no stack frames
     assert "checkout-7f9c" not in text  # no hosts
-    assert o["follow_ups"] == [reports.ENGINEERING_FOLLOW_UP]
 
 
-def test_exec_overview_acknowledged_with_status_update(api, client):
-    inc = _incident(
-        status="acknowledged",
-        acknowledgements=[{"at": "2026-01-01T00:04:00Z", "acknowledger": {"summary": "Alice Smith"}}],
-        assignments=[{"assignee": {"summary": "Alice Smith"}}],
-    )
-    _mock(api, inc=inc)
-    o = reports.get_executive_overview(client, INC, now=NOW)
-
-    assert "is being worked on by Alice Smith (open 3h 15m)" in o["headline"]
-    assert o["status"]["time_to_acknowledge"] == "4m"
-    assert o["latest_update"] == {
-        "at": "2026-01-01T00:30:00Z",
-        "by": "Alice Smith",
-        "message": "Checkout degraded; rollback in progress.",
-        "kind": "status update",
-    }
-    assert o["next_steps"] == ["Being worked on by Alice Smith."]
-    assert [e["event"] for e in o["key_events"]] == ["trigger", "acknowledge", "status_update"]
-
-
-def test_exec_overview_resolved_uses_log_for_owners_and_asks_for_postmortem(api, client):
+def test_exec_overview_resolved_keeps_assignment_history_from_the_log(api, client):
     resolved_log = [
         {"type": "resolve_log_entry", "created_at": "2026-01-01T01:30:00Z", "summary": "Resolved by Alice Smith.", "agent": {"summary": "Alice Smith"}},
         *LOG,
     ]
     # PagerDuty clears assignments and acknowledgements on resolve.
-    inc = _incident(status="resolved", resolved_at="2026-01-01T01:30:00Z")
+    inc = _incident(status="resolved", resolved_at="2026-01-01T01:30:00Z", last_status_change_by={"summary": "Alice Smith"})
     _mock(api, inc=inc, log=resolved_log)
-    o = reports.get_executive_overview(client, INC, now=NOW)
+    o = reports.get_executive_overview(client, INC)
 
-    assert "was RESOLVED after 1h 30m" in o["headline"]
-    assert o["status"]["resolved_by"] == "Alice Smith"
-    assert o["response"]["owners"] == ["Alice Smith"]
-    assert o["response"]["acknowledged_by"] == ["Alice Smith"]
-    assert o["next_steps"] == ["Resolved high-severity incident: schedule a postmortem."]
+    assert o["status"]["resolved_at"] == "2026-01-01T01:30:00Z"
+    assert o["status"]["last_status_change_by"] == "Alice Smith"
+    assert "assigned_to" not in o["response"]
+    assert o["response"]["assignment_events"] == [{"at": "2026-01-01T00:00:00Z", "assignees": ["Alice Smith"]}]
+    assert o["response"]["acknowledge_events"] == [{"at": "2026-01-01T00:04:00Z", "by": "Alice Smith"}]
+    assert o["key_events"][-1]["event"] == "resolve"
 
 
 def test_exec_overview_nobody_on_call(api, client):
-    log = [e for e in LOG if e["type"] == "trigger_log_entry"]
-    _mock(api, log=log, oncall_levels=[])
-    o = reports.get_executive_overview(client, INC, now=NOW)
-    assert "No one is currently on call for this service; escalate manually." in o["next_steps"]
-    assert o["next_steps"][0] == "Nobody has acknowledged it and no one has been paged; find an owner now."
+    _mock(api, oncall_levels=[])
+    o = reports.get_executive_overview(client, INC)
+    assert "on_call_now" not in o["response"]
+
+
+# ------------------------------------------------------------ both reports
+
+
+DERIVED_KEYS = {
+    "headline", "next_steps", "age", "open_for", "duration", "time_to_acknowledge", "before_incident",
+    "current_level", "next_escalation", "summary_of_escalation", "escalation_outlook", "customer_facing",
+    "latest_update", "how", "why",
+}
+
+
+def _keys(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield k
+            yield from _keys(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _keys(v)
+
+
+@pytest.mark.parametrize("report", [reports.get_engineering_report, reports.get_executive_overview])
+def test_reports_contain_no_derived_fields(api, client, report):
+    _mock(api)
+    assert not DERIVED_KEYS & set(_keys(report(client, INC)))
 
 
 @pytest.mark.parametrize("report", [reports.get_engineering_report, reports.get_executive_overview])
 def test_reports_survive_a_failing_section(api, client, report):
     _mock(api)
     api.get(f"/incidents/{INC}/notes").respond(403, json={"error": {"message": "Forbidden"}})
-    r = report(client, INC, now=NOW)
-    assert r["headline"]
+    r = report(client, INC)
+    assert r["incident"]["number"] == 1
     assert any("Could not load notes" in w for w in r["warnings"])
 
 
-# ------------------------------------------------------------ next steps
+def test_engineering_report_exact_timings(api, client):
+    resolved = _incident(status="resolved", resolved_at="2026-01-01T01:30:05Z")
+    _mock(api, inc=resolved)
+    i = reports.get_engineering_report(client, INC, now=NOW)["incident"]
+    assert i["seconds_since_created"] == 11700
+    assert i["seconds_to_resolve"] == 5405  # exact: 1h30m05s
+    assert i["seconds_to_first_acknowledge"] == 240
+    assert i["escalation_count"] == 0
 
 
-def test_engineering_next_steps_are_ordered_with_evidence(api, client):
-    _mock(api)
-    steps = reports.get_engineering_report(client, INC, now=NOW)["next_steps"]
-
-    assert [s["action"] for s in steps] == [
-        "Acknowledge the incident if you are taking it, so responders know it is being handled.",
-        'Inspect change "Deploy checkout v2.3.1" and consider rolling it back.',
-        "Follow the linked runbook or dashboard: Checkout NPE runbook.",
-        "Start from the stack trace in trigger → details.",
-        "Read the latest responder finding before starting.",
-    ]
-    ack, change, runbook, trace, note = steps
-    assert ack["why"].startswith("Nobody has acknowledged it; it is assigned to Alice Smith.")
-    assert "Escalation to level 2" in ack["why"]
-    assert change["why"] == "It landed 12m before the incident started (from GitHub Actions)."
-    assert runbook["link"] == "https://runbooks/checkout-npe"
-    assert trace["why"] == (
-        "TimeoutError: payment gateway did not respond in 2s "
-        '(top frame: File "/app/payments/gateway.py", line 57, in charge)'
-    )
-    assert note["why"] == 'Alice Smith at 2026-01-01T00:20:00Z: "NPE started right after v2.3.1"'
-
-
-def test_engineering_next_steps_flag_an_upstream_cascade(api, client):
-    _mock(api)
-    api.get("/incidents").respond(
-        json=page("incidents", [incident("PDBINC", 9, "DB connections exhausted", service={"id": "PDB0001", "summary": "payments-db"})])
-    )
-    steps = reports.get_engineering_report(client, INC, now=NOW)["next_steps"]
-    cascade = steps[1]
-    assert cascade == {
-        "action": "Check incident #9 on payments-db first.",
-        "why": "payments-db is a dependency of Checkout and also has an open incident; this may be a cascade.",
-    }
-
-
-def test_engineering_next_steps_when_acknowledged(api, client):
-    inc = _incident(status="acknowledged", acknowledgements=[{"at": "2026-01-01T00:04:00Z", "acknowledger": {"summary": "Alice Smith"}}])
-    _mock(api, inc=inc)
-    r = reports.get_engineering_report(client, INC, now=NOW)
-    assert r["next_steps"][0] == {"action": "Coordinate with Alice Smith before changing anything.", "why": "Alice Smith acknowledged it and own the response."}
-    assert r["escalation"]["summary"] == "Acknowledged: automatic escalation is paused until it is resolved or un-acknowledged."
-
-
-def test_engineering_next_steps_without_machine_data_ask_the_reporter(api, client):
-    inc = _incident(first_trigger_log_entry={"channel": {"type": "web_trigger", "details": "Site feels slow"}})
-    _mock(api, inc=inc, alerts=[], service_changes=[])
-    api.get(f"/incidents/{INC}/notes").respond(json={"notes": []})
-    steps = reports.get_engineering_report(client, INC, now=NOW)["next_steps"]
-    assert steps[1] == {
-        "action": "Ask Datadog for details (symptoms, scope, when it started).",
-        "why": "No alerts or machine data are attached; the only description is the text entered when it was "
-        "created on the PagerDuty website.",
-    }
-
-
-def test_engineering_next_steps_flag_stale_incidents(api, client):
-    _mock(api)
-    later = datetime(2026, 1, 3, 0, 0, tzinfo=timezone.utc)
-    steps = reports.get_engineering_report(client, INC, now=later)["next_steps"]
-    assert steps[-1] == {"action": "Confirm the problem is still happening; if not, resolve the incident.", "why": "It has been open for 2d 0h."}
-
-
-@pytest.mark.parametrize(
-    "trace, expected",
-    [
-        (JAVA_TRACE, 'java.lang.NullPointerException: Cannot invoke "User.getCart()" because "user" is null '
-                     "(top frame: at com.shop.checkout.CartService.total(CartService.java:42))"),
-        (PY_TRACE, 'TimeoutError: payment gateway did not respond in 2s (top frame: File "/app/payments/gateway.py", line 57, in charge)'),
-        ("panic: runtime error\ngoroutine 1 [running]:\nmain.main()", "panic: runtime error"),
-    ],
-)
-def test_trace_headline(trace, expected):
-    assert reports._trace_headline(trace) == expected
-
-
-# ------------------------------------------------------------ escalation
-
-ONE_LEVEL = {"name": "EP", "num_loops": 0, "escalation_rules": [{"escalation_delay_in_minutes": 30, "targets": [{"summary": "Kyle"}]}]}
-TRIGGER = {"type": "trigger_log_entry", "created_at": "2026-01-01T00:00:00Z"}
-
-
-def test_escalation_upcoming():
-    now = datetime(2026, 1, 1, 0, 10, tzinfo=timezone.utc)
-    e = reports._escalation(TWO_LEVEL_POLICY, incident(), [TRIGGER], None, now)
-    assert e["current_level"] == 1
-    assert e["next_escalation"] == {"level": 2, "targets": ["Payments secondary (schedule)"], "at": "2026-01-01T00:30:00Z"}
-    assert e["summary"] == "If nobody acknowledges, PagerDuty escalates to level 2 (Payments secondary (schedule)) in 20m."
-
-
-def test_escalation_after_reaching_the_last_level():
-    log = [{"type": "escalate_log_entry", "created_at": "2026-01-01T00:30:00Z"}, TRIGGER]
-    e = reports._escalation(TWO_LEVEL_POLICY, incident(), log, None, NOW)
-    assert e["current_level"] == 2
-    assert e["next_escalation"] is None
-    assert e["summary"] == "Level 2 is the last level and the policy does not repeat: PagerDuty will not page anyone else automatically."
-
-
-def test_escalation_single_level_policy():
-    e = reports._escalation(ONE_LEVEL, incident(), [TRIGGER], None, NOW)
-    assert e["summary"].startswith("Level 1 is the last level and the policy does not repeat")
-
-
-def test_escalation_repeating_policy_wraps_back_to_level_1():
-    policy = {**TWO_LEVEL_POLICY, "num_loops": 1}
-    log = [{"type": "escalate_log_entry", "created_at": "2026-01-01T00:30:00Z"}, TRIGGER]
-    now = datetime(2026, 1, 1, 0, 45, tzinfo=timezone.utc)
-    e = reports._escalation(policy, incident(), log, None, now)
-    assert e["current_level"] == 2
-    assert e["next_escalation"]["level"] == 1
-    assert e["summary"] == "If nobody acknowledges, PagerDuty escalates to level 1 (Alice Smith) in 15m."
-
-
-def test_escalation_paused_while_acknowledged_with_timeout():
-    e = reports._escalation(TWO_LEVEL_POLICY, incident(status="acknowledged"), [TRIGGER], 1800, NOW)
-    assert e["summary"] == "Acknowledged: escalation is paused, but the incident re-triggers after 30m without being resolved."
-    assert "current_level" not in e
-
-
-def test_escalation_counts_only_since_the_latest_trigger():
-    log = [
-        {"type": "trigger_log_entry", "created_at": "2026-01-01T02:00:00Z"},  # reopened later
-        {"type": "escalate_log_entry", "created_at": "2026-01-01T00:30:00Z"},
-        TRIGGER,
-    ]
-    now = datetime(2026, 1, 1, 2, 5, tzinfo=timezone.utc)
-    e = reports._escalation(TWO_LEVEL_POLICY, incident(), log, None, now)
-    assert e["current_level"] == 1
-
-
-def test_join_and_plural():
-    assert reports._join([]) == ""
-    assert reports._join(["A"]) == "A"
-    assert reports._join(["A", "B"]) == "A and B"
-    assert reports._join(["A", "B", "A", "C"]) == "A, B and C"
-    assert reports._plural(1, "person", "people") == "1 person"
-    assert reports._plural(3, "stack trace") == "3 stack traces"
+@pytest.mark.parametrize("report", [reports.get_engineering_report, reports.get_executive_overview])
+def test_log_based_timings_are_omitted_when_the_log_is_partial(api, client, report):
+    # 100 entries fetched = PagerDuty may have more, so the first acknowledgement or an
+    # escalation could be missing: don't report numbers that might be wrong.
+    full_page = [{"type": "annotate_log_entry", "created_at": f"2026-01-01T01:{m:02d}:00Z"} for m in range(50)] * 2
+    _mock(api, log=full_page)
+    r = report(client, INC, now=NOW)
+    block = r.get("incident", {}) | r.get("status", {})
+    assert "seconds_to_first_acknowledge" not in block
+    assert "escalation_count" not in block
+    assert block["seconds_since_created"] == 11700  # doesn't depend on the log
+    assert any("log-based timings are omitted" in f for f in r["follow_ups"])

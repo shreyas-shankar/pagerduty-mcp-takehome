@@ -50,11 +50,12 @@ def test_server_instructions_tell_the_agent_to_offer_similar_incidents():
     assert "executive overview" in instructions
 
 
-def test_server_instructions_explain_how_to_answer_what_next():
+def test_server_instructions_leave_reasoning_to_the_model():
     instructions = server.mcp.instructions
-    assert "what to do next" in instructions
-    assert "next_steps" in instructions
-    assert "responding to the incident or managing it" in instructions
+    assert "PagerDuty data only" in instructions
+    assert "That reasoning is yours" in instructions
+    assert "exact timestamp subtractions" in instructions
+    assert "next_steps" not in instructions
 
 
 def test_expected_errors_reach_the_model_with_their_message(api):

@@ -122,7 +122,7 @@ def test_similar_incidents_combines_aiops_and_service_history(api, client):
         api.get(f"/incidents/{iid}/notes").respond(json={"notes": []})
         api.get(f"/incidents/{iid}/log_entries").respond(json=page("log_entries", []))
 
-    result = incidents.find_similar_incidents(client, "6", now=NOW)
+    result = incidents.find_similar_incidents(client, "6")
 
     params = history.calls.last.request.url.params
     assert params.get_list("service_ids[]") == ["PSVC001"]
@@ -132,7 +132,6 @@ def test_similar_incidents_combines_aiops_and_service_history(api, client):
         "id": "POLD1",
         "title": "Checkout is down",
         "created_at": "2025-12-01T00:00:00Z",
-        "age": "31d 3h ago",
         "score": 0.92,
     }
     # The incident itself is excluded from its own history.
@@ -150,11 +149,11 @@ def test_similar_incidents_without_aiops_falls_back_to_service_history(api, clie
     assert "frequency" not in result
     assert "similar_by_pagerduty" not in result
     assert result["recent_on_same_service"] == []
-    assert result["note"] == "No similar or earlier incidents found for this service."
+    assert "past_incidents API" in result["note"]  # says where the data comes from, no conclusion
     assert "warnings" not in result
 
 
-def test_similar_incidents_include_how_past_ones_were_resolved(api, client):
+def test_similar_incidents_include_the_resolution_record(api, client):
     api.get("/incidents/6").respond(json={"incident": incident()})
     api.get(f"/incidents/{INC}/past_incidents").respond(402, json={"error": {"message": "not entitled"}})
     api.get(f"/incidents/{INC}/outlier_incident").respond(402, json={"error": {"message": "not entitled"}})
@@ -182,10 +181,14 @@ def test_similar_incidents_include_how_past_ones_were_resolved(api, client):
     result = incidents.find_similar_incidents(client, "6")
 
     old, still_open = result["recent_on_same_service"]
-    assert old["how_it_was_resolved"] == {
+    # Every note and status update, oldest first; no choosing which note "is" the resolution.
+    assert old["resolution_record"] == {
         "resolved_by": "Bob",
         "resolved_at": "2025-12-01T00:30:00Z",
-        "notes": [{"by": "Bob", "content": "Resolution: restarted the payment worker pool"}],
-        "last_status_update": "Checkout restored",
+        "notes": [
+            {"at": "2025-12-01T00:05:00Z", "by": "Bob", "content": "Looking"},
+            {"at": "2025-12-01T00:20:00Z", "by": "Bob", "content": "Resolution: restarted the payment worker pool"},
+        ],
+        "status_updates": [{"at": "2025-12-01T00:25:00Z", "message": "Checkout restored"}],
     }
-    assert "how_it_was_resolved" not in still_open  # only resolved incidents are looked up
+    assert "resolution_record" not in still_open  # only resolved incidents are looked up
