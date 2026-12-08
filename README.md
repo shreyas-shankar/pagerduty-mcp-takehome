@@ -102,8 +102,8 @@ only connect to MCP servers hosted on the internet (see below). The commands her
 each tool's MCP documentation; `setup.sh` does not cover them.
 
 > **Note:** these Gemini and ChatGPT instructions have not been tested. They are taken from
-> Google's and OpenAI's documentation. Of the clients in this README, only Claude Code has been
-> connected to this server and used.
+> Google's and OpenAI's documentation. Of the clients in this README, Claude Code and Claude
+> Desktop have been connected to this server and tested.
 
 **Gemini CLI** ([MCP docs](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md)):
 
