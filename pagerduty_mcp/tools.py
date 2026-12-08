@@ -14,7 +14,6 @@ Design choices:
 
 from __future__ import annotations
 
-import json
 import re
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -32,9 +31,6 @@ _STATUS_FILTERS: dict[str, list[str]] = {
     "any": ["triggered", "acknowledged", "resolved"],
 }
 _SERVICE_ID_RE = re.compile(r"^P[A-Z0-9]{6}$")
-MAX_ALERTS = 20
-MAX_TIMELINE = 50
-MAX_DETAIL_CHARS = 1500
 
 
 class ToolInputError(PagerDutyError):
@@ -281,106 +277,3 @@ def list_incidents(
         "truncated": truncated,
         "incidents": [_incident_summary(i, now) for i in incidents],
     }
-
-
-def _trim_details(details: Any) -> Any:
-    if details is None:
-        return None
-    text = details if isinstance(details, str) else json.dumps(details, default=str)
-    if len(text) <= MAX_DETAIL_CHARS:
-        return details
-    return text[:MAX_DETAIL_CHARS] + "... [truncated]"
-
-
-def _alert(alert: dict[str, Any]) -> dict[str, Any]:
-    body = alert.get("body") or {}
-    cef = body.get("cef_details") or {}
-    return {
-        "summary": alert.get("summary"),
-        "status": alert.get("status"),
-        "severity": alert.get("severity"),
-        "created_at": to_utc(alert.get("created_at")),
-        "source": cef.get("source_origin") or cef.get("source_component") or (alert.get("integration") or {}).get("summary"),
-        "details": _trim_details(body.get("details") or cef.get("details")),
-    }
-
-
-def _log_entry(entry: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "at": to_utc(entry.get("created_at")),
-        "event": (entry.get("type") or "").removesuffix("_log_entry"),
-        "summary": entry.get("summary"),
-        "by": (entry.get("agent") or {}).get("summary"),
-    }
-
-
-def get_incident_context(client: PagerDutyClient, incident: str, now: datetime | None = None) -> dict[str, Any]:
-    ref = str(incident or "").strip().lstrip("#")
-    if not ref:
-        raise ToolInputError("An incident number (e.g. 6) or ID is required.")
-    try:
-        inc = client.get(f"/incidents/{ref}")["incident"]
-    except NotFoundError:
-        raise ToolInputError(
-            f"No incident '{incident}' found. Use list_incidents to find the incident number or ID."
-        ) from None
-
-    inc_id = inc["id"]
-    context = _incident_summary(inc, now)
-    context.update(
-        {
-            "description": inc.get("description") if inc.get("description") != inc.get("title") else None,
-            "escalation_policy": _ref(inc.get("escalation_policy")),
-            "teams": [t.get("summary") for t in inc.get("teams") or []],
-            "last_status_change_at": inc.get("last_status_change_at"),
-            "resolved_at": inc.get("resolved_at"),
-            "alert_counts": inc.get("alert_counts"),
-        }
-    )
-
-    # The sections below are best-effort: one failing (e.g. a token without
-    # access to notes) should not hide everything else about the incident.
-    warnings: list[str] = []
-
-    def section(name: str, fn):
-        try:
-            return fn()
-        except PagerDutyError as exc:
-            warnings.append(f"Could not load {name}: {exc}")
-            return None
-
-    context["alerts"] = section(
-        "alerts",
-        lambda: [_alert(a) for a in client.paginate(f"/incidents/{inc_id}/alerts", "alerts", max_items=MAX_ALERTS)],
-    )
-    context["notes"] = section(
-        "notes",
-        lambda: sorted(
-            (
-                {"at": to_utc(n.get("created_at")), "by": (n.get("user") or {}).get("summary"), "content": n.get("content")}
-                for n in client.get(f"/incidents/{inc_id}/notes").get("notes", [])
-            ),
-            key=lambda n: n["at"] or "",
-        ),
-    )
-    context["timeline"] = section(
-        "timeline",
-        lambda: sorted(
-            (
-                _log_entry(e)
-                for e in client.paginate(
-                    f"/incidents/{inc_id}/log_entries",
-                    "log_entries",
-                    {"is_overview": "true"},
-                    max_items=MAX_TIMELINE,
-                )
-            ),
-            key=lambda e: e["at"] or "",
-        ),
-    )
-    policy_id = (inc.get("escalation_policy") or {}).get("id")
-    if policy_id:
-        context["currently_on_call"] = section("current on-call", lambda: _oncall_for_policy(client, policy_id))
-    if warnings:
-        context["warnings"] = warnings
-    return {k: v for k, v in context.items() if v is not None}

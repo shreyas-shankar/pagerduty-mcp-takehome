@@ -26,7 +26,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from pagerduty_mcp import tools
+from pagerduty_mcp import incidents, tools
 from pagerduty_mcp.client import PagerDutyClient, PagerDutyError
 
 # stdout is the MCP stdio channel: all logging must go to stderr.
@@ -38,7 +38,10 @@ mcp = MCPServer(
         "Read-only access to a PagerDuty account: services, who is on call, and incidents. "
         "Always answer from tool results; never guess names, contact details or statuses. "
         "Services can be referred to by name. If a service name is ambiguous or unknown, "
-        "the tool returns the candidates: ask the user to pick one."
+        "the tool returns the candidates: ask the user to pick one. "
+        "To investigate an incident, start with get_incident_context and follow its `follow_ups`. "
+        "After presenting an incident's context, ask the user whether they want to see similar past "
+        "incidents; only call find_similar_incidents if they say yes."
     ),
 )
 
@@ -121,14 +124,57 @@ def list_incidents(
 @mcp.tool()
 @pd_errors_to_tool_errors
 def get_incident_context(incident: str) -> dict[str, Any]:
-    """Everything needed to start investigating one incident.
+    """Everything needed to START investigating one incident. Use this first.
 
-    `incident` is the incident number (e.g. "6" or "#6") or its ID. Returns the
-    incident's status, urgency, priority, service, assignees and acknowledgements;
-    its alerts (with source and trimmed details); responder notes; a timeline of
-    what has happened so far; and who is currently on call for it, with contact methods.
+    `incident` is the incident number (e.g. "6" or "#6") or its ID. Returns:
+    - incident: status, urgency, priority, type, age, link, conference bridge
+    - trigger: the original event that created it, including its full details
+      (for manually created incidents this is the only description there is)
+    - service: description and the business services it impacts
+    - responders: assigned_to, acknowledged_by, and `notified` (who PagerDuty paged, how and when)
+    - alerts (trimmed), notes, a condensed timeline, recent_changes (deploys linked to it, if any)
+    - on_call_now: who to contact, by escalation level, with email/phone/SMS
+    - follow_ups: what to do next. Always ask the user the similar-incidents question listed there.
     """
-    return tools.get_incident_context(get_client(), incident)
+    return incidents.get_incident_context(get_client(), incident)
+
+
+@mcp.tool()
+@pd_errors_to_tool_errors
+def get_incident_timeline(incident: str, limit: int = 200) -> dict[str, Any]:
+    """Every event on an incident, oldest first: triggers, notifications (who was paged, how),
+    assignments, escalations, acknowledgements, priority changes, notes, status updates, resolution.
+
+    Use when the condensed timeline from get_incident_context isn't enough, e.g. to explain
+    why an acknowledgement took long or who was escalated to. `limit` caps the number of
+    (most recent) events, 1-1000.
+    """
+    return incidents.get_incident_timeline(get_client(), incident, limit)
+
+
+@mcp.tool()
+@pd_errors_to_tool_errors
+def get_alert_details(incident: str, alert_id: str | None = None, limit: int = 10) -> dict[str, Any]:
+    """Full payloads of an incident's alerts: custom details, CEF fields, links (runbooks, dashboards).
+
+    get_incident_context trims alert details; use this when you need the complete data.
+    Pass `alert_id` (from get_incident_context) for one alert, or omit it to get up to
+    `limit` alerts (1-50).
+    """
+    return incidents.get_alert_details(get_client(), incident, alert_id, limit)
+
+
+@mcp.tool()
+@pd_errors_to_tool_errors
+def find_similar_incidents(incident: str, limit: int = 5) -> dict[str, Any]:
+    """Past incidents that resemble this one, to answer "has this happened before?".
+
+    Only call this after the user has said they want to see similar past incidents.
+    Returns PagerDuty's own similarity matches and how often this kind of incident occurs
+    (when the account has PagerDuty AIOps), plus the most recent incidents on the same
+    service. `limit` is per list (1-20).
+    """
+    return incidents.find_similar_incidents(get_client(), incident, limit)
 
 
 if __name__ == "__main__":
