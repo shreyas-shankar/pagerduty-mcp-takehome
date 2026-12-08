@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import pytest
 
 from pagerduty_mcp import incidents
+from pagerduty_mcp.client import PagerDutyError
 from pagerduty_mcp.tools import ToolInputError
 
 from .conftest import incident, page
@@ -100,95 +101,33 @@ def test_alert_details_explains_incidents_without_alerts(api, client):
     api.get(f"/incidents/{INC}/alerts").respond(json=page("alerts", []))
     result = incidents.get_alert_details(client, "1")
     assert result["alerts"] == []
-    assert "trigger" in result["note"]
+    assert "failure.trigger of get_engineering_report" in result["note"]
 
 
-# --------------------------------------------------------- similar incidents
+# --------------------------------------------------------- input validation
 
 
-def test_similar_incidents_combines_aiops_and_service_history(api, client):
-    api.get("/incidents/6").respond(json={"incident": incident()})
-    api.get(f"/incidents/{INC}/past_incidents").respond(
-        json={"past_incidents": [{"incident": {"id": "POLD1", "title": "Checkout is down", "created_at": "2025-12-01T00:00:00Z"}, "score": 0.92}]}
-    )
-    api.get(f"/incidents/{INC}/outlier_incident").respond(
-        json={"outlier_incident": {"incident": {"id": INC, "occurrence": {"count": 3, "category": "frequent", "since": "a", "until": "b"}}}}
-    )
-    history = api.get("/incidents").respond(
-        json=page("incidents", [incident(), incident("POLD2", 2, "Checkout slow", status="resolved")])
-    )
-
-    for iid in ("POLD1", "POLD2"):
-        api.get(f"/incidents/{iid}/notes").respond(json={"notes": []})
-        api.get(f"/incidents/{iid}/log_entries").respond(json=page("log_entries", []))
-
-    result = incidents.find_similar_incidents(client, "6")
-
-    params = history.calls.last.request.url.params
-    assert params.get_list("service_ids[]") == ["PSVC001"]
-    assert params["date_range"] == "all"
-    assert result["frequency"]["category"] == "frequent"
-    assert result["similar_by_pagerduty"][0] == {
-        "id": "POLD1",
-        "title": "Checkout is down",
-        "created_at": "2025-12-01T00:00:00Z",
-        "score": 0.92,
-    }
-    # The incident itself is excluded from its own history.
-    assert [i["id"] for i in result["recent_on_same_service"]] == ["POLD2"]
+@pytest.mark.parametrize("bad", ["../users", "6/../../users", "#abc", "6 7", "P-1", "#"])
+def test_malformed_incident_refs_are_refused_before_any_request(api, client, bad):
+    with pytest.raises(ToolInputError, match="is not an incident number"):
+        incidents.get_incident_timeline(client, bad)
+    assert not api.calls
 
 
-def test_similar_incidents_without_aiops_falls_back_to_service_history(api, client):
-    api.get("/incidents/6").respond(json={"incident": incident()})
-    api.get(f"/incidents/{INC}/past_incidents").respond(402, json={"error": {"message": "not entitled"}})
-    api.get(f"/incidents/{INC}/outlier_incident").respond(402, json={"error": {"message": "not entitled"}})
-    api.get("/incidents").respond(json=page("incidents", [incident()]))
-
-    result = incidents.find_similar_incidents(client, "6")
-
-    assert "frequency" not in result
-    assert "similar_by_pagerduty" not in result
-    assert result["recent_on_same_service"] == []
-    assert "past_incidents API" in result["note"]  # says where the data comes from, no conclusion
-    assert "warnings" not in result
+@pytest.mark.parametrize("good, path", [("#6", "/incidents/6"), (" 6 ", "/incidents/6"), ("PINC001", "/incidents/PINC001"), ("q1w2e3r4t5", "/incidents/q1w2e3r4t5")])
+def test_numbers_and_ids_are_accepted(api, client, good, path):
+    api.get(path).respond(json={"incident": incident()})
+    api.get(f"/incidents/{INC}/log_entries").respond(json=page("log_entries", []))
+    assert incidents.get_incident_timeline(client, good)["incident"]["id"] == INC
 
 
-def test_similar_incidents_include_the_resolution_record(api, client):
-    api.get("/incidents/6").respond(json={"incident": incident()})
-    api.get(f"/incidents/{INC}/past_incidents").respond(402, json={"error": {"message": "not entitled"}})
-    api.get(f"/incidents/{INC}/outlier_incident").respond(402, json={"error": {"message": "not entitled"}})
-    api.get("/incidents").respond(
-        json=page("incidents", [incident(), incident("POLD", 2, "Checkout down", status="resolved"), incident("POPEN", 3, "Still open")])
-    )
-    api.get("/incidents/POLD/notes").respond(
-        json={
-            "notes": [
-                {"created_at": "2025-12-01T00:20:00Z", "user": {"summary": "Bob"}, "content": "Resolution: restarted the payment worker pool"},
-                {"created_at": "2025-12-01T00:05:00Z", "user": {"summary": "Bob"}, "content": "Looking"},
-            ]
-        }
-    )
-    api.get("/incidents/POLD/log_entries").respond(
-        json=page(
-            "log_entries",
-            [
-                {"type": "resolve_log_entry", "created_at": "2025-12-01T00:30:00Z", "agent": {"summary": "Bob"}},
-                {"type": "status_update_log_entry", "created_at": "2025-12-01T00:25:00Z", "message": "Checkout restored"},
-            ],
-        )
-    )
+def test_malformed_alert_id_is_refused(api, client):
+    api.get("/incidents/1").respond(json={"incident": incident()})
+    with pytest.raises(ToolInputError, match="is not a PagerDuty alert ID"):
+        incidents.get_alert_details(client, "1", alert_id="../../users")
 
-    result = incidents.find_similar_incidents(client, "6")
 
-    old, still_open = result["recent_on_same_service"]
-    # Every note and status update, oldest first; no choosing which note "is" the resolution.
-    assert old["resolution_record"] == {
-        "resolved_by": "Bob",
-        "resolved_at": "2025-12-01T00:30:00Z",
-        "notes": [
-            {"at": "2025-12-01T00:05:00Z", "by": "Bob", "content": "Looking"},
-            {"at": "2025-12-01T00:20:00Z", "by": "Bob", "content": "Resolution: restarted the payment worker pool"},
-        ],
-        "status_updates": [{"at": "2025-12-01T00:25:00Z", "message": "Checkout restored"}],
-    }
-    assert "resolution_record" not in still_open  # only resolved incidents are looked up
+def test_an_incident_response_without_the_incident_is_a_clear_error(api, client):
+    api.get("/incidents/1").respond(json={"unexpected": True})
+    with pytest.raises(PagerDutyError, match="has no 'incident'"):
+        incidents.get_incident_timeline(client, "1")

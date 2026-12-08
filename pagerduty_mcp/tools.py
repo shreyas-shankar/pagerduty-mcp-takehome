@@ -30,7 +30,9 @@ _STATUS_FILTERS: dict[str, list[str]] = {
     "resolved": ["resolved"],
     "any": ["triggered", "acknowledged", "resolved"],
 }
-_SERVICE_ID_RE = re.compile(r"^P[A-Z0-9]{6}$")
+# Any single alphanumeric token might be an ID (PagerDuty IDs aren't all "P" +
+# 6 characters); only such tokens are put in a URL path.
+_ID_RE = re.compile(r"^[A-Za-z0-9]+$")
 
 
 class ToolInputError(PagerDutyError):
@@ -134,16 +136,22 @@ def _person(user: dict[str, Any]) -> dict[str, Any]:
 
 
 def resolve_service(client: PagerDutyClient, service: str) -> dict[str, Any]:
-    """Find exactly one service by ID, exact name, or unique partial name."""
+    """Find exactly one service by ID, exact name, or unique partial name.
+
+    A single-word input is tried as an ID first; if PagerDuty has no such
+    service, it is searched for as a name.
+    """
     needle = (service or "").strip()
     if not needle:
         raise ToolInputError("A service name or ID is required. Use list_services to see available services.")
 
-    if _SERVICE_ID_RE.match(needle):
+    if _ID_RE.match(needle):
         try:
-            return client.get(f"/services/{needle}")["service"]
-        except NotFoundError:
-            pass  # might be a name that happens to look like an ID
+            return client.get_object(f"/services/{needle}", "service")
+        except PagerDutyError as exc:
+            if exc.status_code not in (400, 404):
+                raise
+            # Not an ID PagerDuty knows: search for it as a name.
 
     matches = client.paginate("/services", "services", {"query": needle})
     exact = [s for s in matches if s["name"].lower() == needle.lower()]

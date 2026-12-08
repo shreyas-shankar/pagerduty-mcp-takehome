@@ -3,9 +3,10 @@ from datetime import datetime, timezone
 import pytest
 
 from pagerduty_mcp import tools
+from pagerduty_mcp.client import PagerDutyError
 from pagerduty_mcp.tools import ToolInputError
 
-from .conftest import contact, incident, oncall, page, service, user
+from .conftest import contact, incident, not_a_service_id, oncall, page, service, user
 
 NOW = datetime(2026, 1, 1, 3, 15, tzinfo=timezone.utc)
 
@@ -46,17 +47,20 @@ def test_resolve_service_prefers_exact_name_among_partial_matches(api, client):
 
 
 def test_resolve_service_accepts_unique_partial_match(api, client):
+    not_a_service_id(api, "payments")
     api.get("/services").respond(json=page("services", [service("P1", "Payments API")]))
     assert tools.resolve_service(client, "payments")["name"] == "Payments API"
 
 
 def test_resolve_service_ambiguous_lists_candidates(api, client):
+    not_a_service_id(api, "Pro")
     api.get("/services").respond(json=page("services", [service("P1", "Pro 10"), service("P2", "Pro 20")]))
     with pytest.raises(ToolInputError, match=r"matches 2 services: Pro 10, Pro 20"):
         tools.resolve_service(client, "Pro")
 
 
 def test_resolve_service_unknown_lists_available_services(api, client):
+    not_a_service_id(api, "Payments")
     api.get("/services", params={"query": "Payments"}).respond(json=page("services", []))
     api.get("/services").respond(json=page("services", [service("P1", "Checkout"), service("P2", "Search")]))
     with pytest.raises(ToolInputError, match=r"No service matches 'Payments'.*Checkout, Search"):
@@ -87,6 +91,7 @@ def _mock_checkout_service(api):
 
 
 def test_get_oncall_groups_by_level_with_contact_methods(api, client):
+    not_a_service_id(api, "Checkout")
     _mock_checkout_service(api)
     alice = user(
         "U1",
@@ -141,6 +146,7 @@ def test_get_oncall_groups_by_level_with_contact_methods(api, client):
 
 
 def test_get_oncall_reports_when_nobody_is_on_call(api, client):
+    not_a_service_id(api, "Checkout")
     _mock_checkout_service(api)
     api.get("/oncalls").respond(json=page("oncalls", []))
     result = tools.get_oncall(client, "Checkout")
@@ -166,6 +172,7 @@ def test_list_incidents_defaults_to_open_across_all_time(api, client):
 
 
 def test_list_incidents_filters_and_summarizes(api, client):
+    not_a_service_id(api, "Checkout")
     _mock_checkout_service(api)
     acked = incident(
         "PINC002",
@@ -206,3 +213,23 @@ def test_list_incidents_marks_truncated_results(api, client):
 def test_list_incidents_rejects_unknown_status(client):
     with pytest.raises(ToolInputError, match="status must be one of"):
         tools.list_incidents(client, status="closed")
+
+
+@pytest.mark.parametrize("service_id", ["PABC12", "P1", "pqrs123", "SVC00000001"])
+def test_resolve_service_accepts_ids_of_any_length(api, client, service_id):
+    api.get(f"/services/{service_id}").respond(json={"service": service(service_id, "Checkout")})
+    assert tools.resolve_service(client, service_id)["id"] == service_id
+
+
+def test_resolve_service_only_tries_single_alphanumeric_words_as_ids(api, client):
+    # A multi-word name or one with punctuation never goes into a URL path.
+    api.get("/services").respond(json=page("services", [service("P1", "web/api"), service("P2", "Widget Pro")]))
+    assert tools.resolve_service(client, "web/api")["id"] == "P1"
+    assert tools.resolve_service(client, "Widget Pro")["id"] == "P2"
+    assert all(c.request.url.path == "/services" for c in api.calls)
+
+
+def test_resolve_service_reports_real_errors_from_the_id_lookup(api, client):
+    api.get("/services/PSVC001").respond(403, json={"error": {"message": "Forbidden"}})
+    with pytest.raises(PagerDutyError, match="403"):
+        tools.resolve_service(client, "PSVC001")

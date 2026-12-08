@@ -87,3 +87,9 @@ def incident(id="PINC001", number=1, title="Checkout is down", status="triggered
 
 def page(key, items, more=False):
     return {key: items, "more": more, "limit": 100, "offset": 0}
+
+
+def not_a_service_id(api, *names):
+    """A single-word service name is tried as an ID first: PagerDuty answers 404."""
+    for name in names:
+        api.get(f"/services/{name}").respond(404, json={"error": {"message": "Not Found"}})

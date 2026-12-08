@@ -2,50 +2,58 @@
 
 - get_incident_timeline: every log entry, oldest first
 - get_alert_details: untrimmed alert payloads
-- find_similar_incidents: "has this happened before?"
 
-They are separate tools so the reports stay small; the reports' `follow_ups`
-tell the agent when to use them.
+They are separate tools so the incident report stays small; the report's
+`follow_ups` tell the agent when to use them.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from .client import NotFoundError, PagerDutyClient, PagerDutyError
-from .tools import ToolInputError, _incident_summary, _ref, to_utc
+from .tools import ToolInputError, to_utc
 
 MAX_LOG_ENTRIES = 100  # log entries fetched for a report
 MAX_DETAIL_CHARS = 1500  # trigger details in a report
 MAX_FULL_DETAIL_CHARS = 20000  # per alert in get_alert_details
 PARALLELISM = 6
 
-# Add-on features (AIOps, change events) answer 402 "not entitled" or 404 on
+# An incident number ("6", "#6") or a PagerDuty ID: anything else is refused
+# before it reaches a URL path (e.g. "../users").
+_INCIDENT_REF = re.compile(r"^(#?\d+|[A-Za-z0-9]+)$")
+_ID = re.compile(r"^[A-Za-z0-9]+$")
+
+# Add-on features (change events, related incidents) answer 402 "not entitled" or 404 on
 # accounts without them. That is "not available", not a failure worth flagging.
 _NOT_AVAILABLE = {402, 404}
-
-SIMILAR_INCIDENTS_FOLLOW_UP = (
-    "Ask the user: 'Do you want to see similar past incidents?' "
-    "If they say yes, call find_similar_incidents with this incident."
-)
-
 
 # ---------------------------------------------------------------- helpers
 
 
 def fetch_incident(client: PagerDutyClient, incident: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Get an incident by number ("6", "#6") or ID."""
-    ref = str(incident or "").strip().lstrip("#")
-    if not ref:
+    raw = str(incident or "").strip()
+    if not raw:
         raise ToolInputError("An incident number (e.g. 6) or ID is required.")
+    if not _INCIDENT_REF.match(raw):
+        raise ToolInputError(
+            f"'{incident}' is not an incident number (e.g. 6 or #6) or a PagerDuty incident ID. "
+            "Use list_incidents to find it."
+        )
+    ref = raw.lstrip("#")
     try:
-        return client.get(f"/incidents/{ref}", params)["incident"]
+        inc = client.get_object(f"/incidents/{ref}", "incident", params)
     except NotFoundError:
         raise ToolInputError(
             f"No incident '{incident}' found. Use list_incidents to find the incident number or ID."
         ) from None
+    if not inc.get("id"):
+        raise PagerDutyError(f"PagerDuty's response for incident '{incident}' has no ID.")
+    return inc
 
 
 def _trim(value: Any, limit: int) -> Any:
@@ -152,14 +160,22 @@ def _change_event(ce: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in out.items() if v not in (None, [])}
 
 
+def not_available_reason(what: str, exc: PagerDutyError) -> str:
+    return f"{what} is not available on this PagerDuty account ({exc.status_code})."
+
+
 class _Sections:
-    """Run independent requests in parallel; record failures instead of raising."""
+    """Run independent requests in parallel; record failures instead of raising.
+
+    A section that fails is recorded in `unavailable` (name -> reason), so the
+    report can say "unknown" rather than show an empty value.
+    """
 
     def __init__(self, workers: int = PARALLELISM):
         self._pool = ThreadPoolExecutor(max_workers=workers)
         self._futures: dict[str, Any] = {}
         self._optional: set[str] = set()
-        self.warnings: list[str] = []
+        self.unavailable: dict[str, str] = {}
 
     def submit(self, name: str, fn: Callable[[], Any], optional: bool = False) -> None:
         self._futures[name] = self._pool.submit(fn)
@@ -171,8 +187,9 @@ class _Sections:
             return self._futures[name].result()
         except PagerDutyError as exc:
             if name in self._optional and exc.status_code in _NOT_AVAILABLE:
-                return None  # add-on not enabled on this account
-            self.warnings.append(f"Could not load {name}: {exc}")
+                self.unavailable[name] = not_available_reason(name, exc)  # add-on not enabled
+            else:
+                self.unavailable[name] = f"Could not load {name}: {exc}"
             return None
 
     def close(self) -> None:
@@ -203,8 +220,10 @@ def get_alert_details(client: PagerDutyClient, incident: str, alert_id: str | No
     inc = fetch_incident(client, incident)
     inc_id = inc["id"]
     if alert_id:
+        if not _ID.match(alert_id.strip()):
+            raise ToolInputError(f"'{alert_id}' is not a PagerDuty alert ID. Call get_alert_details without alert_id to list them.")
         try:
-            alerts = [client.get(f"/incidents/{inc_id}/alerts/{alert_id}")["alert"]]
+            alerts = [client.get_object(f"/incidents/{inc_id}/alerts/{alert_id.strip()}", "alert")]
         except NotFoundError:
             raise ToolInputError(
                 f"Incident {inc.get('incident_number')} has no alert '{alert_id}'. "
@@ -236,147 +255,6 @@ def get_alert_details(client: PagerDutyClient, incident: str, alert_id: str | No
     if not out:
         result["note"] = (
             "PagerDuty returned no alerts for this incident. "
-            "Its trigger details are in failure.trigger_details of get_engineering_report."
+            "Its trigger details are in failure.trigger of get_engineering_report."
         )
     return result
-
-
-def find_similar_incidents(
-    client: PagerDutyClient, incident: str, limit: int = 5
-) -> dict[str, Any]:
-    inc = fetch_incident(client, incident)
-    inc_id = inc["id"]
-    service = inc.get("service") or {}
-    limit = max(1, min(limit, 20))
-
-    sections = _Sections(workers=3)
-    try:
-        sections.submit(
-            "similar incidents (PagerDuty AIOps)",
-            lambda: client.get(f"/incidents/{inc_id}/past_incidents", {"limit": limit}).get("past_incidents", []),
-            optional=True,
-        )
-        sections.submit(
-            "how often this happens (PagerDuty AIOps)",
-            lambda: client.get(f"/incidents/{inc_id}/outlier_incident").get("outlier_incident"),
-            optional=True,
-        )
-        sections.submit(
-            "recent incidents on the service",
-            lambda: client.paginate(
-                "/incidents",
-                "incidents",
-                {
-                    "service_ids[]": [service.get("id")],
-                    "date_range": "all",
-                    "sort_by": "created_at:desc",
-                    "statuses[]": ["triggered", "acknowledged", "resolved"],
-                },
-                max_items=limit + 1,  # +1: the incident itself may be in the list
-            ),
-        )
-        past = sections.result("similar incidents (PagerDuty AIOps)")
-        outlier = sections.result("how often this happens (PagerDuty AIOps)")
-        recent = sections.result("recent incidents on the service")
-    finally:
-        sections.close()
-
-    result: dict[str, Any] = {
-        "incident": {"id": inc_id, "number": inc.get("incident_number"), "title": inc.get("title"), "service": _ref(service)},
-    }
-    occurrence = ((outlier or {}).get("incident") or {}).get("occurrence")
-    if occurrence:
-        result["frequency"] = {
-            "category": occurrence.get("category"),  # novel / rare / frequent
-            "similar_count": occurrence.get("count"),
-            "since": occurrence.get("since"),
-            "until": occurrence.get("until"),
-        }
-    if past is not None:
-        result["similar_by_pagerduty"] = [
-            {
-                "id": (p.get("incident") or {}).get("id"),
-                "title": (p.get("incident") or {}).get("title") or (p.get("incident") or {}).get("summary"),
-                "created_at": to_utc((p.get("incident") or {}).get("created_at")),
-                "score": p.get("score"),
-            }
-            for p in past
-        ]
-    if recent is not None:
-        result["recent_on_same_service"] = [
-            {k: v for k, v in _incident_summary(i).items() if k in ("id", "number", "title", "status", "urgency", "created_at", "resolved_at", "seconds_to_resolve", "url")}
-            for i in recent
-            if i["id"] != inc_id
-        ][:limit]
-        result["recent_on_same_service"] = [
-            {k: v for k, v in i.items() if v is not None} for i in result["recent_on_same_service"]
-        ]
-    _attach_past_fixes(client, result, sections.warnings)
-    result["note"] = (
-        "similar_by_pagerduty comes from PagerDuty's past_incidents API (AIOps add-on); "
-        "recent_on_same_service is the latest incidents on the same service."
-    )
-    if sections.warnings:
-        result["warnings"] = sections.warnings
-    return result
-
-
-MAX_PAST_FIXES = 3
-MAX_PAST_NOTES = 5
-
-
-def _attach_past_fixes(client: PagerDutyClient, result: dict[str, Any], warnings: list[str]) -> None:
-    """Add the resolve event, notes and status updates of the top few past incidents.
-
-    This is PagerDuty data only; the model decides what (if anything) fixed it.
-
-    PagerDuty's own matches come first, then resolved incidents on the same service.
-    Each costs two requests (notes, log), run in parallel.
-    """
-    candidates = [i for i in result.get("similar_by_pagerduty") or [] if i.get("id")]
-    candidates += [i for i in result.get("recent_on_same_service") or [] if i.get("status") == "resolved"]
-    seen, picked = set(), []
-    for item in candidates:
-        if item["id"] not in seen:
-            seen.add(item["id"])
-            picked.append(item)
-    picked = picked[:MAX_PAST_FIXES]
-    if not picked:
-        return
-
-    sections = _Sections()
-    try:
-        for item in picked:
-            iid = item["id"]
-            sections.submit(f"notes for {iid}", lambda iid=iid: client.get(f"/incidents/{iid}/notes").get("notes", []))
-            sections.submit(
-                f"log for {iid}",
-                lambda iid=iid: client.paginate(f"/incidents/{iid}/log_entries", "log_entries", max_items=100),
-            )
-        fetched = {item["id"]: (sections.result(f"notes for {item['id']}"), sections.result(f"log for {item['id']}")) for item in picked}
-    finally:
-        sections.close()
-    warnings.extend(sections.warnings)
-
-    for item in picked:
-        notes, log = fetched[item["id"]]
-        events = sorted(_oldest_first(log or []), key=lambda e: to_utc(e.get("created_at")) or "")
-        resolve = next((e for e in reversed(events) if (e.get("type") or "").startswith("resolve")), None)
-        ordered_notes = sorted(notes or [], key=lambda n: to_utc(n.get("created_at")) or "")
-        updates = [
-            {"at": to_utc(e.get("created_at")), "message": e.get("message")}
-            for e in events
-            if e.get("type") == "status_update_log_entry" and e.get("message")
-        ]
-        fix = {
-            "resolved_by": ((resolve or {}).get("agent") or {}).get("summary"),
-            "resolved_at": to_utc((resolve or {}).get("created_at")),
-            "notes": [
-                {"at": to_utc(n.get("created_at")), "by": (n.get("user") or {}).get("summary"), "content": _trim(n.get("content"), 500)}
-                for n in ordered_notes[-MAX_PAST_NOTES:]
-            ],
-            "status_updates": updates[-MAX_PAST_NOTES:],
-        }
-        fix = {k: v for k, v in fix.items() if v not in (None, [])}
-        if fix:
-            item["resolution_record"] = fix

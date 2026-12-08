@@ -7,12 +7,15 @@ with Python dicts:
 - offset pagination (`limit` / `offset` / `more`)
 - retries: HTTP 429 (honouring `ratelimit-reset` / `Retry-After`), 5xx and
   network errors, with a capped backoff
-- HTTP errors mapped to `PagerDutyError` with a message a human (or an LLM)
-  can act on
+- HTTP errors, and responses that aren't the JSON we expect, mapped to
+  `PagerDutyError` with a message a human (or an LLM) can act on
+- an optional overall deadline (`with_deadline`): every request and retry
+  wait is cut to the time left, so one tool call can't run for minutes
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from typing import Any, Callable
@@ -48,6 +51,7 @@ class PagerDutyClient:
         max_retries: int = 3,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self._http = httpx.Client(
             base_url=base_url,
@@ -58,11 +62,34 @@ class PagerDutyClient:
                 "Accept": "application/vnd.pagerduty+json;version=2",
             },
         )
+        self._timeout = timeout
         self._max_retries = max_retries
         self._sleep = sleep
+        self._clock = clock
+        self._deadline: float | None = None
+        self._time_limit: float | None = None
 
     def close(self) -> None:
         self._http.close()
+
+    def with_deadline(self, seconds: float) -> PagerDutyClient:
+        """A view of this client (same connection pool) whose calls must finish within `seconds`.
+
+        Don't close the view: it shares the underlying connection pool.
+        """
+        bounded = copy.copy(self)
+        bounded._deadline = self._clock() + seconds
+        bounded._time_limit = seconds
+        return bounded
+
+    def _remaining(self, path: str) -> float | None:
+        """Seconds left before the deadline (None = no deadline); raises once it has passed."""
+        if self._deadline is None:
+            return None
+        left = self._deadline - self._clock()
+        if left <= 0:
+            raise PagerDutyError(f"Gave up on {path}: the {self._time_limit:g}s time limit for this call ran out.")
+        return left
 
     # ------------------------------------------------------------------ core
 
@@ -70,25 +97,43 @@ class PagerDutyClient:
         """GET a path and return the decoded JSON body, retrying transient failures."""
         attempt = 0
         while True:
+            left = self._remaining(path)
+            timeout = self._timeout if left is None else min(self._timeout, left)
             try:
-                resp = self._http.get(path, params=params)
+                resp = self._http.get(path, params=params, timeout=timeout)
             except httpx.TransportError as exc:
+                error = PagerDutyError(f"Could not reach PagerDuty ({exc.__class__.__name__}): {exc}")
                 if attempt >= self._max_retries:
-                    raise PagerDutyError(f"Could not reach PagerDuty ({exc.__class__.__name__}): {exc}") from exc
-                self._backoff(attempt, None)
+                    raise error from exc
+                self._backoff(attempt, None, path, error)
                 attempt += 1
                 continue
 
             if resp.status_code == 429 or resp.status_code >= 500:
                 if attempt >= self._max_retries:
                     raise self._error_for(resp)
-                self._backoff(attempt, resp)
+                self._backoff(attempt, resp, path, self._error_for(resp))
                 attempt += 1
                 continue
 
             if resp.status_code >= 400:
                 raise self._error_for(resp)
-            return resp.json()
+            try:
+                body = resp.json()
+            except ValueError:
+                raise PagerDutyError(
+                    f"PagerDuty returned a response for {path} that is not JSON ({resp.status_code}).", resp.status_code
+                ) from None
+            if not isinstance(body, dict):
+                raise PagerDutyError(f"PagerDuty returned an unexpected response for {path}.", resp.status_code)
+            return body
+
+    def get_object(self, path: str, key: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """GET a single object (e.g. `/incidents/X` -> body["incident"]), checking it is there."""
+        obj = self.get(path, params).get(key)
+        if not isinstance(obj, dict):
+            raise PagerDutyError(f"PagerDuty's response for {path} has no '{key}'.")
+        return obj
 
     def paginate(
         self,
@@ -105,6 +150,8 @@ class PagerDutyClient:
             page_size = PAGE_SIZE if max_items is None else max(1, min(PAGE_SIZE, max_items - len(items)))
             body = self.get(path, {**(params or {}), "limit": page_size, "offset": offset})
             page = body.get(key, [])
+            if not isinstance(page, list):
+                raise PagerDutyError(f"PagerDuty's response for {path} has no '{key}' list.")
             items.extend(page)
             if max_items is not None and len(items) >= max_items:
                 return items[:max_items]
@@ -114,7 +161,8 @@ class PagerDutyClient:
 
     # --------------------------------------------------------------- helpers
 
-    def _backoff(self, attempt: int, resp: httpx.Response | None) -> None:
+    def _backoff(self, attempt: int, resp: httpx.Response | None, path: str, error: PagerDutyError) -> None:
+        """Wait before retrying; give up with `error` if the wait would pass the deadline."""
         delay = None
         if resp is not None:
             # PagerDuty sends `ratelimit-reset` (seconds until the window resets);
@@ -130,6 +178,9 @@ class PagerDutyClient:
         if delay is None:
             delay = 2.0**attempt  # 1s, 2s, 4s ...
         delay = min(delay, MAX_BACKOFF_SECONDS)
+        left = self._remaining(path)
+        if left is not None and delay >= left:
+            raise error  # retrying would only run out the clock
         status = resp.status_code if resp is not None else "network error"
         log.warning("PagerDuty request failed (%s); retrying in %.1fs", status, delay)
         self._sleep(delay)
@@ -138,11 +189,11 @@ class PagerDutyClient:
     def _error_for(resp: httpx.Response) -> PagerDutyError:
         detail = ""
         try:
-            err = resp.json().get("error", {})
-            detail = err.get("message", "")
+            err = resp.json().get("error") or {}
+            detail = str(err.get("message", ""))
             if err.get("errors"):
-                detail += ": " + "; ".join(err["errors"])
-        except ValueError:
+                detail += ": " + "; ".join(map(str, err["errors"]))
+        except (ValueError, AttributeError, TypeError):  # not JSON, or not PagerDuty's error shape
             detail = resp.text[:200]
 
         code = resp.status_code

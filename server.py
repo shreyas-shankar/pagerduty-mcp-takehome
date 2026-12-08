@@ -39,11 +39,11 @@ mcp = MCPServer(
         "Always answer from tool results; never guess names, contact details or statuses. "
         "Services can be referred to by name. If a service name is ambiguous or unknown, "
         "the tool returns the candidates: ask the user to pick one. "
-        "To investigate an incident, start with get_engineering_report and follow its `follow_ups`. "
-        "After presenting it, ask the user whether they would like an executive overview, and whether "
-        "they want to see similar past incidents. Only call get_executive_overview or "
-        "find_similar_incidents if they say yes. If the user is a manager or executive, or asks about "
-        "impact or status rather than technical cause, use get_executive_overview instead. "
+        "To investigate an incident, start with get_engineering_report and follow its `follow_ups`; "
+        "use get_incident_timeline and get_alert_details when you need the full log or alert payloads. "
+        "In tool results, an empty list means none; `{\"unavailable\": reason}` means unknown, so never "
+        "report it as none; `truncated: true` means there is more than shown, so never present a "
+        "truncated list as complete. "
         "The tools return PagerDuty data only: they do not rank causes, predict escalations or "
         "recommend actions. That reasoning is yours. The only calculations are exact timestamp "
         "subtractions in whole seconds (fields ending in `_seconds`, measured against `as_of` where "
@@ -56,18 +56,26 @@ mcp = MCPServer(
     ),
 )
 
+# Overall time limit for one tool call, retries included. The report makes a
+# dozen requests in parallel; a section that can't finish in time is marked
+# unavailable rather than holding up the whole answer.
+TOOL_TIME_LIMIT_SECONDS = 25.0
+
 _client: PagerDutyClient | None = None
 
 
 def get_client() -> PagerDutyClient:
-    """Create the API client on first use, so a missing token is a clear tool error, not a crash at startup."""
+    """The API client, bounded by a fresh time limit for this tool call.
+
+    Created on first use, so a missing token is a clear tool error, not a crash at startup.
+    """
     global _client
     if _client is None:
         token = os.environ.get("PAGERDUTY_API_TOKEN")
         if not token:
             raise ToolError("PAGERDUTY_API_TOKEN is not set in the MCP server's environment.")
         _client = PagerDutyClient(token)
-    return _client
+    return _client.with_deadline(TOOL_TIME_LIMIT_SECONDS)
 
 
 def pd_errors_to_tool_errors(fn):
@@ -142,49 +150,38 @@ def get_engineering_report(incident: str) -> dict[str, Any]:
 
     `incident` is the incident number (e.g. "6" or "#6") or its ID. All data comes from the
     PagerDuty API (timestamps in UTC); nothing is estimated or recommended. The only
-    calculations are exact elapsed seconds between timestamps (`as_of` is "now"). Returns:
+    calculations are exact elapsed seconds between timestamps (`as_of` is "now").
+
+    Reading it: `[]` means PagerDuty has none (e.g. `acknowledged_by: []` = nobody has
+    acknowledged). `{"unavailable": "<reason>"}` means the value is UNKNOWN (a request failed,
+    an add-on is not on the account, or the log was too long); the top-level `unavailable` lists
+    every such section. A list that can be capped is `{"items": [...], "truncated": bool}`
+    (alerts add `total`): if `truncated` is true, there is more than shown.
+
+    Returns:
     - incident: status, urgency, priority, created/last-changed/resolved timestamps,
-      seconds_since_created, seconds_to_resolve, seconds_to_first_acknowledge,
-      escalation_count (the last two only when the full log was fetched), alert counts
-    - responders: assigned_to, acknowledged_by, notified (PagerDuty's notification log
+      seconds_since_created, seconds_to_resolve, seconds_to_first_acknowledge (null = never
+      acknowledged), escalation_count, alert counts
+    - responders: assigned_to, acknowledged_by, notified (the newest 20 notification log
       entries), plus assignment and acknowledge events from the log
     - escalation_policy: levels with escalation_delay_in_minutes and targets, num_loops,
       and the service's acknowledgement timeout
     - on_call_now: who is on call for the policy, by level, with email/phone/SMS
     - failure: service, sources (hosts/components from alert CEF fields), the trigger event,
-      error messages and STACK TRACES found in the trigger and alert payloads, other key fields
+      alerts_searched (how many alert payloads were read), error messages and STACK TRACES
+      found in the trigger and alert payloads, other key fields
     - alerts: each alert's summary, severity, status, source, created_at and dedup key
     - changes: change events PagerDuty linked to the incident, and change events on the
       service in the 24h before it was created (with seconds_before_incident_created)
     - dependencies: what the service depends on, what depends on it, business services, alert sources
     - correlation: incidents PagerDuty's related_incidents API returns, and other open incidents
-    - investigation_so_far: notes, status updates and the technical log events, oldest first
+    - investigation_so_far: the newest 20 notes and 10 status updates (long text cut with a
+      marker) and the technical log events, oldest first
     - links: runbooks/dashboards from alert and trigger contexts, the incident page, conference bridge
-    - follow_ups: questions to ask the user next (executive overview, similar incidents)
+    - unavailable: each section that could not be loaded, with the reason
+    - follow_ups: which drill-down tool has data the report cut short (empty if nothing was)
     """
     return reports.get_engineering_report(get_client(), incident)
-
-
-@mcp.tool()
-@pd_errors_to_tool_errors
-def get_executive_overview(incident: str) -> dict[str, Any]:
-    """Non-technical data about an incident for an executive or manager: status, impact, response.
-
-    `incident` is the incident number (e.g. "6" or "#6") or its ID. All data comes from the
-    PagerDuty API (timestamps in UTC); nothing is estimated or recommended. The only
-    calculations are exact elapsed seconds between timestamps (`as_of` is "now"). Returns:
-    - status: PagerDuty status, created / last changed (and by whom) / resolved timestamps,
-      seconds_since_created, seconds_to_resolve, seconds_to_first_acknowledge and
-      escalation_count (the last two only when the full log was fetched)
-    - impact: urgency, priority and its description, incident type, service and its
-      description, business services that depend on it
-    - response: assigned_to, acknowledged_by, notified, assignment and acknowledge events,
-      teams, the escalation policy (levels, delays, num_loops) and who is on call
-    - status_updates and notes, oldest first
-    - key_events: trigger, acknowledge, escalate, priority/urgency changes, resolve, reopen
-    Contains no stack traces or alert payloads; use get_engineering_report for those.
-    """
-    return reports.get_executive_overview(get_client(), incident)
 
 
 @mcp.tool()
@@ -210,21 +207,6 @@ def get_alert_details(incident: str, alert_id: str | None = None, limit: int = 1
     `limit` alerts (1-50).
     """
     return incidents.get_alert_details(get_client(), incident, alert_id, limit)
-
-
-@mcp.tool()
-@pd_errors_to_tool_errors
-def find_similar_incidents(incident: str, limit: int = 5) -> dict[str, Any]:
-    """Past incidents that resemble this one, to answer "has this happened before?".
-
-    Only call this after the user has said they want to see similar past incidents.
-    Returns PagerDuty's own similarity matches and how often this kind of incident occurs
-    (when the account has PagerDuty AIOps), plus the most recent incidents on the same
-    service. `limit` is per list (1-20). The top few resolved matches include a
-    `resolution_record`: who resolved it and when, its notes and its status updates,
-    as recorded in PagerDuty.
-    """
-    return incidents.find_similar_incidents(get_client(), incident, limit)
 
 
 if __name__ == "__main__":
