@@ -94,6 +94,69 @@ Claude Desktop:
 
 Other MCP clients, such as Cursor, take the same command, arguments and environment variable.
 
+### Connect to Gemini and ChatGPT
+
+This server runs on your machine and talks over stdio. Google's and OpenAI's **command-line
+tools** can start it the same way Claude Code does. Their **web and mobile apps** cannot: they
+only connect to MCP servers hosted on the internet (see below). The commands here follow
+each tool's MCP documentation; `setup.sh` does not cover them.
+
+> **Note:** these Gemini and ChatGPT instructions have not been tested. They are taken from
+> Google's and OpenAI's documentation. Of the clients in this README, only Claude Code has been
+> connected to this server and used.
+
+**Gemini CLI** ([MCP docs](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md)):
+
+```bash
+gemini mcp add --scope user -e PAGERDUTY_API_TOKEN=<your_token> pagerduty /path/to/pagerduty-mcp-takehome/.venv/bin/python /path/to/pagerduty-mcp-takehome/server.py
+```
+
+Or add it to `~/.gemini/settings.json` yourself:
+
+```json
+{
+  "mcpServers": {
+    "pagerduty": {
+      "command": "/path/to/pagerduty-mcp-takehome/.venv/bin/python",
+      "args": ["/path/to/pagerduty-mcp-takehome/server.py"],
+      "env": { "PAGERDUTY_API_TOKEN": "$PAGERDUTY_API_TOKEN" }
+    }
+  }
+}
+```
+
+`$PAGERDUTY_API_TOKEN` is read from your shell when Gemini CLI starts, so the token stays out of
+the file. Gemini CLI doesn't pass variables named like `*TOKEN*` to servers unless they are
+listed in `env`, as here. Run `/mcp` in a Gemini CLI session to check the server is connected.
+
+**OpenAI Codex CLI** ([MCP docs](https://developers.openai.com/codex/mcp)):
+
+```bash
+codex mcp add pagerduty --env PAGERDUTY_API_TOKEN=<your_token> -- /path/to/pagerduty-mcp-takehome/.venv/bin/python /path/to/pagerduty-mcp-takehome/server.py
+```
+
+Or add it to `~/.codex/config.toml` yourself:
+
+```toml
+[mcp_servers.pagerduty]
+command = "/path/to/pagerduty-mcp-takehome/.venv/bin/python"
+args = ["/path/to/pagerduty-mcp-takehome/server.py"]
+
+[mcp_servers.pagerduty.env]
+PAGERDUTY_API_TOKEN = "<your_token>"
+```
+
+OpenAI's documentation says the ChatGPT desktop app and the Codex IDE extension share this
+configuration with Codex CLI.
+
+**The ChatGPT and Gemini web and mobile apps** add custom MCP servers by URL, and need a
+server reachable over HTTPS using MCP's Streamable HTTP transport. This server doesn't offer
+that yet. The MCP library it uses supports it (`mcp.run(transport="streamable-http")`), but
+hosting it is more than a transport switch. The server holds a token that can read the whole
+PagerDuty account, including people's phone numbers. Put on the internet without
+authentication, it would give anyone with the URL that access. Supporting these apps safely
+needs OAuth in front of the server, or a token per user, plus somewhere to host it.
+
 **Without an LLM**: the [MCP Inspector](https://github.com/modelcontextprotocol/inspector)
 (needs Node.js) lists the tools and lets you call them by hand:
 
