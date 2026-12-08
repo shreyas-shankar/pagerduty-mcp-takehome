@@ -43,7 +43,13 @@ mcp = MCPServer(
         "After presenting it, ask the user whether they would like an executive overview, and whether "
         "they want to see similar past incidents. Only call get_executive_overview or "
         "find_similar_incidents if they say yes. If the user is a manager or executive, or asks about "
-        "impact or status rather than technical cause, use get_executive_overview instead."
+        "impact or status rather than technical cause, use get_executive_overview instead. "
+        "When the user asks what to do next about an incident, answer from the `next_steps` of the "
+        "report that fits them: get_engineering_report for someone responding to or debugging it, "
+        "get_executive_overview for someone managing it or reporting on it. If you can't tell which, "
+        "ask whether they are responding to the incident or managing it. Present the steps in order "
+        "with their `why`; don't invent steps the data doesn't support. These tools are read-only: "
+        "you can recommend acknowledging or resolving, but the user must do it in PagerDuty."
     ),
 )
 
@@ -130,6 +136,11 @@ def get_engineering_report(incident: str) -> dict[str, Any]:
 
     `incident` is the incident number (e.g. "6" or "#6") or its ID. Returns:
     - headline: one-sentence technical summary (start your answer from it)
+    - next_steps: ordered actions for a responder, each with `why` (the evidence) and
+      sometimes a `link`. Use these to answer "what should I do next?"
+    - responders: who it's assigned to, who acknowledged, who was paged (how and when)
+    - escalation: the policy's levels, the current level, and whether/when PagerDuty
+      will escalate on its own (`summary` says it in one sentence)
     - failure: the failing service and components/hosts, the original trigger details,
       error messages and STACK TRACES extracted from alert payloads, and other key details
     - alerts: each alert's summary, severity, source and dedup key
@@ -153,7 +164,8 @@ def get_executive_overview(incident: str) -> dict[str, Any]:
     - headline: one sentence covering severity, state and business impact
     - status: open/acknowledged/resolved, how long, time to acknowledge, who resolved it
     - impact: urgency, priority, affected service and business services, customer-facing or not
-    - response: owners, who acknowledged, who was paged, escalations, teams
+    - response: owners, who acknowledged, who was paged, escalations, teams, and
+      escalation_outlook (whether PagerDuty will page anyone else on its own)
     - latest_update: the most recent stakeholder status update (or responder note)
     - key_events: milestones only
     - next_steps: concrete, rule-based actions (e.g. nobody has acknowledged; schedule a postmortem)
@@ -195,7 +207,9 @@ def find_similar_incidents(incident: str, limit: int = 5) -> dict[str, Any]:
     Only call this after the user has said they want to see similar past incidents.
     Returns PagerDuty's own similarity matches and how often this kind of incident occurs
     (when the account has PagerDuty AIOps), plus the most recent incidents on the same
-    service. `limit` is per list (1-20).
+    service. `limit` is per list (1-20). The top few resolved matches include
+    `how_it_was_resolved` (resolver, resolution notes, last status update): use it to
+    suggest what fixed it last time.
     """
     return incidents.find_similar_incidents(get_client(), incident, limit)
 

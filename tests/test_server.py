@@ -50,6 +50,13 @@ def test_server_instructions_tell_the_agent_to_offer_similar_incidents():
     assert "executive overview" in instructions
 
 
+def test_server_instructions_explain_how_to_answer_what_next():
+    instructions = server.mcp.instructions
+    assert "what to do next" in instructions
+    assert "next_steps" in instructions
+    assert "responding to the incident or managing it" in instructions
+
+
 def test_expected_errors_reach_the_model_with_their_message(api):
     api.get("/services", params={"query": "Payments"}).respond(json=page("services", []))
     api.get("/services").respond(json=page("services", [service("P1", "Checkout")]))

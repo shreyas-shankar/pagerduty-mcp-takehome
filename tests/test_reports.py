@@ -78,7 +78,17 @@ def _incident(**overrides):
     return incident(**fields)
 
 
-def _mock(api, *, inc=None, log=None, oncall_levels=None, service_changes=None, alerts=None):
+TWO_LEVEL_POLICY = {
+    "name": "Checkout EP",
+    "num_loops": 0,
+    "escalation_rules": [
+        {"escalation_delay_in_minutes": 30, "targets": [{"type": "user_reference", "summary": "Alice Smith"}]},
+        {"escalation_delay_in_minutes": 30, "targets": [{"type": "schedule_reference", "summary": "Payments secondary"}]},
+    ],
+}
+
+
+def _mock(api, *, inc=None, log=None, oncall_levels=None, service_changes=None, alerts=None, policy=None):
     api.get(f"/incidents/{INC}").respond(json={"incident": inc or _incident()})
     api.get(f"/incidents/{INC}/alerts").respond(json=page("alerts", ALERTS if alerts is None else alerts))
     api.get(f"/incidents/{INC}/notes").respond(
@@ -95,6 +105,7 @@ def _mock(api, *, inc=None, log=None, oncall_levels=None, service_changes=None, 
         oncall(user("U2", "Bob Jones"), 2),
     ]
     api.get("/oncalls").respond(json=page("oncalls", levels))
+    api.get("/escalation_policies/PEP0001").respond(json={"escalation_policy": policy or TWO_LEVEL_POLICY})
     api.get("/services/PSVC001").respond(
         json={"service": {"id": "PSVC001", "name": "Checkout", "description": "Takes customer payments", "integrations": [{"summary": "Datadog"}]}}
     )
@@ -188,8 +199,8 @@ def test_engineering_report_timeline_is_technical_only(api, client):
 def test_engineering_report_headline_and_follow_ups(api, client):
     _mock(api)
     r = reports.get_engineering_report(client, INC, now=NOW)
-    assert r["headline"].startswith('#1 "Checkout is down" on Checkout: TRIGGERED, high urgency, opened 3h 15m ago. 2 stack trace(s) found.')
-    assert "1 other incident(s) are open right now." in r["headline"]
+    assert r["headline"].startswith('#1 "Checkout is down" on Checkout: TRIGGERED, high urgency, opened 3h 15m ago. 2 stack traces found.')
+    assert r["headline"].endswith("1 other incident is open right now.")
     # The executive overview is offered first, then similar incidents.
     assert r["follow_ups"][0] == reports.EXEC_OVERVIEW_FOLLOW_UP
     assert "Would you like an executive overview" in r["follow_ups"][0]
@@ -224,15 +235,17 @@ def test_exec_overview_open_and_unacknowledged(api, client):
 
     assert o["headline"] == (
         '#1 "Checkout is down" (high urgency, P1) is OPEN and NOT acknowledged '
-        "(open 3h 15m; 1 people paged). Impacts Online Store."
+        "(open 3h 15m; 1 person paged). Impacts Online Store."
     )
     assert o["status"] == {"state": "open, not acknowledged", "opened_at": "2026-01-01T00:00:00Z", "open_for": "3h 15m"}
     assert o["impact"]["business_services_impacted"] == ["Online Store"]
     assert o["impact"]["customer_facing"] is True
     assert o["impact"]["priority_meaning"] == "Urgent"
     assert o["next_steps"] == [
-        "Nobody has acknowledged it yet. Alice Smith were paged (3h 14m ago); confirm someone is responding.",
-        "If there is still no response, escalate to level 2: Bob Jones.",
+        "Nobody has acknowledged it yet. Alice Smith was paged (3h 14m ago); confirm someone is responding.",
+        # Level 1's 30 minutes ran out long ago, and the log shows no escalation.
+        "Escalation to level 2 (Payments secondary (schedule)) was due 2h 45m ago but no escalation "
+        "is recorded; escalate manually.",
         "No stakeholder status update has been posted yet; ask the owner for one.",
     ]
 
@@ -301,3 +314,145 @@ def test_reports_survive_a_failing_section(api, client, report):
     r = report(client, INC, now=NOW)
     assert r["headline"]
     assert any("Could not load notes" in w for w in r["warnings"])
+
+
+# ------------------------------------------------------------ next steps
+
+
+def test_engineering_next_steps_are_ordered_with_evidence(api, client):
+    _mock(api)
+    steps = reports.get_engineering_report(client, INC, now=NOW)["next_steps"]
+
+    assert [s["action"] for s in steps] == [
+        "Acknowledge the incident if you are taking it, so responders know it is being handled.",
+        'Inspect change "Deploy checkout v2.3.1" and consider rolling it back.',
+        "Follow the linked runbook or dashboard: Checkout NPE runbook.",
+        "Start from the stack trace in trigger → details.",
+        "Read the latest responder finding before starting.",
+    ]
+    ack, change, runbook, trace, note = steps
+    assert ack["why"].startswith("Nobody has acknowledged it; it is assigned to Alice Smith.")
+    assert "Escalation to level 2" in ack["why"]
+    assert change["why"] == "It landed 12m before the incident started (from GitHub Actions)."
+    assert runbook["link"] == "https://runbooks/checkout-npe"
+    assert trace["why"] == (
+        "TimeoutError: payment gateway did not respond in 2s "
+        '(top frame: File "/app/payments/gateway.py", line 57, in charge)'
+    )
+    assert note["why"] == 'Alice Smith at 2026-01-01T00:20:00Z: "NPE started right after v2.3.1"'
+
+
+def test_engineering_next_steps_flag_an_upstream_cascade(api, client):
+    _mock(api)
+    api.get("/incidents").respond(
+        json=page("incidents", [incident("PDBINC", 9, "DB connections exhausted", service={"id": "PDB0001", "summary": "payments-db"})])
+    )
+    steps = reports.get_engineering_report(client, INC, now=NOW)["next_steps"]
+    cascade = steps[1]
+    assert cascade == {
+        "action": "Check incident #9 on payments-db first.",
+        "why": "payments-db is a dependency of Checkout and also has an open incident; this may be a cascade.",
+    }
+
+
+def test_engineering_next_steps_when_acknowledged(api, client):
+    inc = _incident(status="acknowledged", acknowledgements=[{"at": "2026-01-01T00:04:00Z", "acknowledger": {"summary": "Alice Smith"}}])
+    _mock(api, inc=inc)
+    r = reports.get_engineering_report(client, INC, now=NOW)
+    assert r["next_steps"][0] == {"action": "Coordinate with Alice Smith before changing anything.", "why": "Alice Smith acknowledged it and own the response."}
+    assert r["escalation"]["summary"] == "Acknowledged: automatic escalation is paused until it is resolved or un-acknowledged."
+
+
+def test_engineering_next_steps_without_machine_data_ask_the_reporter(api, client):
+    inc = _incident(first_trigger_log_entry={"channel": {"type": "web_trigger", "details": "Site feels slow"}})
+    _mock(api, inc=inc, alerts=[], service_changes=[])
+    api.get(f"/incidents/{INC}/notes").respond(json={"notes": []})
+    steps = reports.get_engineering_report(client, INC, now=NOW)["next_steps"]
+    assert steps[1] == {
+        "action": "Ask Datadog for details (symptoms, scope, when it started).",
+        "why": "No alerts or machine data are attached; the only description is the text entered when it was "
+        "created on the PagerDuty website.",
+    }
+
+
+def test_engineering_next_steps_flag_stale_incidents(api, client):
+    _mock(api)
+    later = datetime(2026, 1, 3, 0, 0, tzinfo=timezone.utc)
+    steps = reports.get_engineering_report(client, INC, now=later)["next_steps"]
+    assert steps[-1] == {"action": "Confirm the problem is still happening; if not, resolve the incident.", "why": "It has been open for 2d 0h."}
+
+
+@pytest.mark.parametrize(
+    "trace, expected",
+    [
+        (JAVA_TRACE, 'java.lang.NullPointerException: Cannot invoke "User.getCart()" because "user" is null '
+                     "(top frame: at com.shop.checkout.CartService.total(CartService.java:42))"),
+        (PY_TRACE, 'TimeoutError: payment gateway did not respond in 2s (top frame: File "/app/payments/gateway.py", line 57, in charge)'),
+        ("panic: runtime error\ngoroutine 1 [running]:\nmain.main()", "panic: runtime error"),
+    ],
+)
+def test_trace_headline(trace, expected):
+    assert reports._trace_headline(trace) == expected
+
+
+# ------------------------------------------------------------ escalation
+
+ONE_LEVEL = {"name": "EP", "num_loops": 0, "escalation_rules": [{"escalation_delay_in_minutes": 30, "targets": [{"summary": "Kyle"}]}]}
+TRIGGER = {"type": "trigger_log_entry", "created_at": "2026-01-01T00:00:00Z"}
+
+
+def test_escalation_upcoming():
+    now = datetime(2026, 1, 1, 0, 10, tzinfo=timezone.utc)
+    e = reports._escalation(TWO_LEVEL_POLICY, incident(), [TRIGGER], None, now)
+    assert e["current_level"] == 1
+    assert e["next_escalation"] == {"level": 2, "targets": ["Payments secondary (schedule)"], "at": "2026-01-01T00:30:00Z"}
+    assert e["summary"] == "If nobody acknowledges, PagerDuty escalates to level 2 (Payments secondary (schedule)) in 20m."
+
+
+def test_escalation_after_reaching_the_last_level():
+    log = [{"type": "escalate_log_entry", "created_at": "2026-01-01T00:30:00Z"}, TRIGGER]
+    e = reports._escalation(TWO_LEVEL_POLICY, incident(), log, None, NOW)
+    assert e["current_level"] == 2
+    assert e["next_escalation"] is None
+    assert e["summary"] == "Level 2 is the last level and the policy does not repeat: PagerDuty will not page anyone else automatically."
+
+
+def test_escalation_single_level_policy():
+    e = reports._escalation(ONE_LEVEL, incident(), [TRIGGER], None, NOW)
+    assert e["summary"].startswith("Level 1 is the last level and the policy does not repeat")
+
+
+def test_escalation_repeating_policy_wraps_back_to_level_1():
+    policy = {**TWO_LEVEL_POLICY, "num_loops": 1}
+    log = [{"type": "escalate_log_entry", "created_at": "2026-01-01T00:30:00Z"}, TRIGGER]
+    now = datetime(2026, 1, 1, 0, 45, tzinfo=timezone.utc)
+    e = reports._escalation(policy, incident(), log, None, now)
+    assert e["current_level"] == 2
+    assert e["next_escalation"]["level"] == 1
+    assert e["summary"] == "If nobody acknowledges, PagerDuty escalates to level 1 (Alice Smith) in 15m."
+
+
+def test_escalation_paused_while_acknowledged_with_timeout():
+    e = reports._escalation(TWO_LEVEL_POLICY, incident(status="acknowledged"), [TRIGGER], 1800, NOW)
+    assert e["summary"] == "Acknowledged: escalation is paused, but the incident re-triggers after 30m without being resolved."
+    assert "current_level" not in e
+
+
+def test_escalation_counts_only_since_the_latest_trigger():
+    log = [
+        {"type": "trigger_log_entry", "created_at": "2026-01-01T02:00:00Z"},  # reopened later
+        {"type": "escalate_log_entry", "created_at": "2026-01-01T00:30:00Z"},
+        TRIGGER,
+    ]
+    now = datetime(2026, 1, 1, 2, 5, tzinfo=timezone.utc)
+    e = reports._escalation(TWO_LEVEL_POLICY, incident(), log, None, now)
+    assert e["current_level"] == 1
+
+
+def test_join_and_plural():
+    assert reports._join([]) == ""
+    assert reports._join(["A"]) == "A"
+    assert reports._join(["A", "B"]) == "A and B"
+    assert reports._join(["A", "B", "A", "C"]) == "A, B and C"
+    assert reports._plural(1, "person", "people") == "1 person"
+    assert reports._plural(3, "stack trace") == "3 stack traces"

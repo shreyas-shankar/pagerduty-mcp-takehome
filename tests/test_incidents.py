@@ -118,6 +118,10 @@ def test_similar_incidents_combines_aiops_and_service_history(api, client):
         json=page("incidents", [incident(), incident("POLD2", 2, "Checkout slow", status="resolved")])
     )
 
+    for iid in ("POLD1", "POLD2"):
+        api.get(f"/incidents/{iid}/notes").respond(json={"notes": []})
+        api.get(f"/incidents/{iid}/log_entries").respond(json=page("log_entries", []))
+
     result = incidents.find_similar_incidents(client, "6", now=NOW)
 
     params = history.calls.last.request.url.params
@@ -148,3 +152,40 @@ def test_similar_incidents_without_aiops_falls_back_to_service_history(api, clie
     assert result["recent_on_same_service"] == []
     assert result["note"] == "No similar or earlier incidents found for this service."
     assert "warnings" not in result
+
+
+def test_similar_incidents_include_how_past_ones_were_resolved(api, client):
+    api.get("/incidents/6").respond(json={"incident": incident()})
+    api.get(f"/incidents/{INC}/past_incidents").respond(402, json={"error": {"message": "not entitled"}})
+    api.get(f"/incidents/{INC}/outlier_incident").respond(402, json={"error": {"message": "not entitled"}})
+    api.get("/incidents").respond(
+        json=page("incidents", [incident(), incident("POLD", 2, "Checkout down", status="resolved"), incident("POPEN", 3, "Still open")])
+    )
+    api.get("/incidents/POLD/notes").respond(
+        json={
+            "notes": [
+                {"created_at": "2025-12-01T00:20:00Z", "user": {"summary": "Bob"}, "content": "Resolution: restarted the payment worker pool"},
+                {"created_at": "2025-12-01T00:05:00Z", "user": {"summary": "Bob"}, "content": "Looking"},
+            ]
+        }
+    )
+    api.get("/incidents/POLD/log_entries").respond(
+        json=page(
+            "log_entries",
+            [
+                {"type": "resolve_log_entry", "created_at": "2025-12-01T00:30:00Z", "agent": {"summary": "Bob"}},
+                {"type": "status_update_log_entry", "created_at": "2025-12-01T00:25:00Z", "message": "Checkout restored"},
+            ],
+        )
+    )
+
+    result = incidents.find_similar_incidents(client, "6")
+
+    old, still_open = result["recent_on_same_service"]
+    assert old["how_it_was_resolved"] == {
+        "resolved_by": "Bob",
+        "resolved_at": "2025-12-01T00:30:00Z",
+        "notes": [{"by": "Bob", "content": "Resolution: restarted the payment worker pool"}],
+        "last_status_update": "Checkout restored",
+    }
+    assert "how_it_was_resolved" not in still_open  # only resolved incidents are looked up

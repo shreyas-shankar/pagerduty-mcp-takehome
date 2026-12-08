@@ -315,6 +315,7 @@ def find_similar_incidents(
             for i in recent
             if i["id"] != inc_id
         ][:limit]
+    _attach_past_fixes(client, result, sections.warnings)
     if not result.get("similar_by_pagerduty") and not result.get("recent_on_same_service"):
         result["note"] = "No similar or earlier incidents found for this service."
     else:
@@ -325,3 +326,59 @@ def find_similar_incidents(
     if sections.warnings:
         result["warnings"] = sections.warnings
     return result
+
+
+MAX_PAST_FIXES = 3
+
+
+def _attach_past_fixes(client: PagerDutyClient, result: dict[str, Any], warnings: list[str]) -> None:
+    """Add `how_it_was_resolved` to the top few past incidents: "what fixed it last time?".
+
+    PagerDuty's own matches come first, then resolved incidents on the same service.
+    Each costs two requests (notes, log), run in parallel.
+    """
+    candidates = [i for i in result.get("similar_by_pagerduty") or [] if i.get("id")]
+    candidates += [i for i in result.get("recent_on_same_service") or [] if i.get("status") == "resolved"]
+    seen, picked = set(), []
+    for item in candidates:
+        if item["id"] not in seen:
+            seen.add(item["id"])
+            picked.append(item)
+    picked = picked[:MAX_PAST_FIXES]
+    if not picked:
+        return
+
+    sections = _Sections()
+    try:
+        for item in picked:
+            iid = item["id"]
+            sections.submit(f"notes for {iid}", lambda iid=iid: client.get(f"/incidents/{iid}/notes").get("notes", []))
+            sections.submit(
+                f"log for {iid}",
+                lambda iid=iid: client.paginate(f"/incidents/{iid}/log_entries", "log_entries", max_items=100),
+            )
+        fetched = {item["id"]: (sections.result(f"notes for {item['id']}"), sections.result(f"log for {item['id']}")) for item in picked}
+    finally:
+        sections.close()
+    warnings.extend(sections.warnings)
+
+    for item in picked:
+        notes, log = fetched[item["id"]]
+        events = sorted(_oldest_first(log or []), key=lambda e: to_utc(e.get("created_at")) or "")
+        resolve = next((e for e in reversed(events) if (e.get("type") or "").startswith("resolve")), None)
+        ordered_notes = sorted(notes or [], key=lambda n: to_utc(n.get("created_at")) or "")
+        # Prefer explicit resolution notes; otherwise the last few notes tell the story.
+        resolution_notes = [n for n in ordered_notes if (n.get("content") or "").lower().startswith("resolution")]
+        chosen = resolution_notes or ordered_notes[-3:]
+        updates = [e.get("message") for e in events if e.get("type") == "status_update_log_entry" and e.get("message")]
+        fix = {
+            "resolved_by": ((resolve or {}).get("agent") or {}).get("summary"),
+            "resolved_at": to_utc((resolve or {}).get("created_at")),
+            "notes": [
+                {"by": (n.get("user") or {}).get("summary"), "content": _trim(n.get("content"), 500)} for n in chosen
+            ],
+            "last_status_update": updates[-1] if updates else None,
+        }
+        fix = {k: v for k, v in fix.items() if v not in (None, [])}
+        if fix:
+            item["how_it_was_resolved"] = fix
