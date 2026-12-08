@@ -35,7 +35,8 @@ def test_exposes_all_tools():
         "list_services",
         "get_oncall",
         "list_incidents",
-        "get_incident_context",
+        "get_engineering_report",
+        "get_executive_overview",
         "get_incident_timeline",
         "get_alert_details",
         "find_similar_incidents",
@@ -46,6 +47,7 @@ def test_server_instructions_tell_the_agent_to_offer_similar_incidents():
     instructions = server.mcp.instructions
     assert "similar past incidents" in instructions
     assert "find_similar_incidents" in instructions
+    assert "executive overview" in instructions
 
 
 def test_expected_errors_reach_the_model_with_their_message(api):

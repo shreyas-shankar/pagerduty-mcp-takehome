@@ -1,10 +1,11 @@
-"""Incident investigation tools.
+"""Incident follow-up tools and the helpers the reports (reports.py) share.
 
-- get_incident_context: the "first look" an engineer or agent needs to start
-  investigating one incident, gathered from ~8 PagerDuty endpoints in parallel.
-- get_incident_timeline, get_alert_details, find_similar_incidents: follow-ups
-  for when the first look isn't enough. They are separate tools so the first
-  look stays small; get_incident_context tells the agent when to use them.
+- get_incident_timeline: every log entry, oldest first
+- get_alert_details: untrimmed alert payloads
+- find_similar_incidents: "has this happened before?"
+
+They are separate tools so the reports stay small; the reports' `follow_ups`
+tell the agent when to use them.
 """
 
 from __future__ import annotations
@@ -16,15 +17,11 @@ from datetime import datetime
 from typing import Any, Callable
 
 from .client import NotFoundError, PagerDutyClient, PagerDutyError
-from .tools import ToolInputError, _incident_summary, _oncall_for_policy, _ref, humanize_age, to_utc
+from .tools import ToolInputError, _incident_summary, _ref, humanize_age, to_utc
 
-MAX_ALERTS = 20
-MAX_LOG_ENTRIES = 100  # log entries fetched for the first look
-MAX_TIMELINE = 40  # events shown in the condensed timeline
-MAX_DETAIL_CHARS = 1500  # per alert / trigger payload in the first look
+MAX_LOG_ENTRIES = 100  # log entries fetched for a report
+MAX_DETAIL_CHARS = 1500  # trigger details in a report
 MAX_FULL_DETAIL_CHARS = 20000  # per alert in get_alert_details
-MAX_CHANGES = 10
-MAX_BUSINESS_SERVICES = 5
 PARALLELISM = 6
 
 # Add-on features (AIOps, change events) answer 402 "not entitled" or 404 on
@@ -130,18 +127,6 @@ def _notified(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(out, key=lambda n: n["at"] or "")
 
 
-def _condensed_timeline(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
-    """Chronological key events; notifications are summarised in `responders.notified` instead."""
-    events = sorted(
-        (_log_event(e) for e in _oldest_first(entries) if e.get("type") != "notify_log_entry"),
-        key=lambda e: e.get("at") or "",
-    )
-    if len(events) <= MAX_TIMELINE:
-        return events, False
-    # Keep how it started and the most recent activity.
-    return events[:5] + events[-(MAX_TIMELINE - 5):], True
-
-
 def _trigger(inc: dict[str, Any]) -> dict[str, Any] | None:
     """The original event that created the incident.
 
@@ -203,133 +188,6 @@ class _Sections:
 # ------------------------------------------------------------------- tools
 
 
-def get_incident_context(client: PagerDutyClient, incident: str, now: datetime | None = None) -> dict[str, Any]:
-    inc = fetch_incident(client, incident, {"include[]": ["first_trigger_log_entries"]})
-    inc_id = inc["id"]
-    service_id = (inc.get("service") or {}).get("id")
-    policy_id = (inc.get("escalation_policy") or {}).get("id")
-
-    sections = _Sections()
-    try:
-        sections.submit(
-            "alerts", lambda: client.paginate(f"/incidents/{inc_id}/alerts", "alerts", max_items=MAX_ALERTS + 1)
-        )
-        sections.submit("notes", lambda: client.get(f"/incidents/{inc_id}/notes").get("notes", []))
-        sections.submit(
-            "log entries",
-            lambda: client.paginate(
-                f"/incidents/{inc_id}/log_entries",
-                "log_entries",
-                {"include[]": ["channels"]},
-                max_items=MAX_LOG_ENTRIES,
-            ),
-        )
-        if policy_id:
-            sections.submit("current on-call", lambda: _oncall_for_policy(client, policy_id))
-        if service_id:
-            sections.submit("service", lambda: _service_with_impact(client, service_id))
-        sections.submit(
-            "related changes",
-            lambda: client.get(f"/incidents/{inc_id}/related_change_events").get("change_events", []),
-            optional=True,
-        )
-
-        alerts = sections.result("alerts")
-        notes = sections.result("notes")
-        log = sections.result("log entries")
-        on_call = sections.result("current on-call") if policy_id else None
-        service = sections.result("service") if service_id else None
-        changes = sections.result("related changes")
-    finally:
-        sections.close()
-
-    summary = _incident_summary(inc, now)
-    context: dict[str, Any] = {
-        "incident": {
-            "id": inc_id,
-            "number": summary["number"],
-            "title": summary["title"],
-            "status": summary["status"],
-            "urgency": summary["urgency"],
-            "priority": summary["priority"],
-            "type": (inc.get("incident_type") or {}).get("name"),
-            "created_at": summary["created_at"],
-            "age": summary["age"],
-            "last_status_change_at": inc.get("last_status_change_at"),
-            "resolved_at": inc.get("resolved_at"),
-            "url": summary["url"],
-            "conference_bridge": inc.get("conference_bridge"),
-            "alert_counts": inc.get("alert_counts"),
-        },
-        "trigger": _trigger(inc),
-        "service": service or _ref(inc.get("service")),
-        "escalation_policy": _ref(inc.get("escalation_policy")),
-        "teams": [t.get("summary") for t in inc.get("teams") or []],
-        "responders": {
-            "assigned_to": summary["assigned_to"],
-            "acknowledged_by": summary["acknowledged_by"],
-            "notified": _notified(log) if log is not None else None,
-        },
-    }
-
-    follow_ups: list[str] = []
-    if alerts is not None:
-        context["alerts"] = [_alert(a, MAX_DETAIL_CHARS) for a in alerts[:MAX_ALERTS]]
-        trimmed = any("[truncated" in str(a.get("details", "")) for a in context["alerts"])
-        if len(alerts) > MAX_ALERTS or trimmed:
-            follow_ups.append("Some alert data was cut short: get_alert_details returns full alert payloads.")
-    if notes is not None:
-        context["notes"] = sorted(
-            (
-                {"at": to_utc(n.get("created_at")), "by": (n.get("user") or {}).get("summary"), "content": n.get("content")}
-                for n in notes
-            ),
-            key=lambda n: n["at"] or "",
-        )
-    if log is not None:
-        context["timeline"], condensed = _condensed_timeline(log)
-        if condensed or len(log) >= MAX_LOG_ENTRIES:
-            follow_ups.append("The timeline is condensed: get_incident_timeline returns every event.")
-    if changes:
-        context["recent_changes"] = [_change_event(c) for c in changes[:MAX_CHANGES]]
-    if on_call is not None:
-        context["on_call_now"] = on_call
-    follow_ups.append(SIMILAR_INCIDENTS_FOLLOW_UP)
-    context["follow_ups"] = follow_ups
-    if sections.warnings:
-        context["warnings"] = sections.warnings
-
-    context["incident"] = {k: v for k, v in context["incident"].items() if v is not None}
-    context["responders"] = {k: v for k, v in context["responders"].items() if v is not None}
-    return {k: v for k, v in context.items() if v not in (None, [], {})}
-
-
-def _service_with_impact(client: PagerDutyClient, service_id: str) -> dict[str, Any]:
-    svc = client.get(f"/services/{service_id}")["service"]
-    out: dict[str, Any] = {"id": svc["id"], "name": svc.get("name"), "description": svc.get("description")}
-    try:
-        rels = client.get(f"/service_dependencies/technical_services/{service_id}").get("relationships", [])
-    except PagerDutyError as exc:
-        if exc.status_code in _NOT_AVAILABLE:
-            rels = []
-        else:
-            raise
-    # Business services that depend on this one = who/what is affected. The
-    # relationship only carries IDs, so look the names up.
-    names = []
-    for rel in rels[:MAX_BUSINESS_SERVICES]:
-        dep = rel.get("dependent_service") or {}
-        if dep.get("id") == service_id or "business_service" not in (dep.get("type") or ""):
-            continue
-        try:
-            names.append(client.get(f"/business_services/{dep['id']}")["business_service"]["name"])
-        except PagerDutyError:
-            names.append(dep["id"])
-    if names:
-        out["business_services_impacted"] = names
-    return {k: v for k, v in out.items() if v is not None}
-
-
 def get_incident_timeline(client: PagerDutyClient, incident: str, limit: int = 200) -> dict[str, Any]:
     inc = fetch_incident(client, incident)
     limit = max(1, min(limit, 1000))
@@ -384,7 +242,7 @@ def get_alert_details(client: PagerDutyClient, incident: str, alert_id: str | No
     if not out:
         result["note"] = (
             "This incident has no alerts (e.g. it was created manually). "
-            "Its original details are in the `trigger` section of get_incident_context."
+            "Its original details are in failure.trigger_details of get_engineering_report."
         )
     return result
 

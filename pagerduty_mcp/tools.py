@@ -71,21 +71,35 @@ def to_utc(ts: str | None) -> str | None:
     return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def humanize_duration(seconds: float) -> str:
+    """3725 -> '1h 2m'; 90000 -> '1d 1h'; 45 -> '<1m'."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "<1m"
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def seconds_between(start: str | None, end: str | None) -> float | None:
+    a, b = _parse_ts(start), _parse_ts(end)
+    if a is None or b is None:
+        return None
+    return (b - a).total_seconds()
+
+
 def humanize_age(ts: str | None, now: datetime | None = None) -> str | None:
     """'2024-01-01T00:00:00Z' -> '3h 12m ago' style relative age."""
     start = _parse_ts(ts)
     if start is None:
         return None
     now = now or datetime.now(timezone.utc)
-    seconds = max(0, int((now - start).total_seconds()))
-    days, rem = divmod(seconds, 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes = rem // 60
-    if days:
-        return f"{days}d {hours}h ago"
-    if hours:
-        return f"{hours}h {minutes}m ago"
-    return f"{minutes}m ago"
+    return humanize_duration((now - start).total_seconds()) + " ago"
 
 
 def _ref(obj: dict[str, Any] | None) -> dict[str, str] | None:

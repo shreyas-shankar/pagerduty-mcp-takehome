@@ -26,7 +26,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from pagerduty_mcp import incidents, tools
+from pagerduty_mcp import incidents, reports, tools
 from pagerduty_mcp.client import PagerDutyClient, PagerDutyError
 
 # stdout is the MCP stdio channel: all logging must go to stderr.
@@ -39,9 +39,11 @@ mcp = MCPServer(
         "Always answer from tool results; never guess names, contact details or statuses. "
         "Services can be referred to by name. If a service name is ambiguous or unknown, "
         "the tool returns the candidates: ask the user to pick one. "
-        "To investigate an incident, start with get_incident_context and follow its `follow_ups`. "
-        "After presenting an incident's context, ask the user whether they want to see similar past "
-        "incidents; only call find_similar_incidents if they say yes."
+        "To investigate an incident, start with get_engineering_report and follow its `follow_ups`. "
+        "After presenting it, ask the user whether they would like an executive overview, and whether "
+        "they want to see similar past incidents. Only call get_executive_overview or "
+        "find_similar_incidents if they say yes. If the user is a manager or executive, or asks about "
+        "impact or status rather than technical cause, use get_executive_overview instead."
     ),
 )
 
@@ -123,20 +125,41 @@ def list_incidents(
 
 @mcp.tool()
 @pd_errors_to_tool_errors
-def get_incident_context(incident: str) -> dict[str, Any]:
-    """Everything needed to START investigating one incident. Use this first.
+def get_engineering_report(incident: str) -> dict[str, Any]:
+    """Technical report for an engineer finding the ROOT CAUSE of an incident. Use this first.
 
     `incident` is the incident number (e.g. "6" or "#6") or its ID. Returns:
-    - incident: status, urgency, priority, type, age, link, conference bridge
-    - trigger: the original event that created it, including its full details
-      (for manually created incidents this is the only description there is)
-    - service: description and the business services it impacts
-    - responders: assigned_to, acknowledged_by, and `notified` (who PagerDuty paged, how and when)
-    - alerts (trimmed), notes, a condensed timeline, recent_changes (deploys linked to it, if any)
-    - on_call_now: who to contact, by escalation level, with email/phone/SMS
-    - follow_ups: what to do next. Always ask the user the similar-incidents question listed there.
+    - headline: one-sentence technical summary (start your answer from it)
+    - failure: the failing service and components/hosts, the original trigger details,
+      error messages and STACK TRACES extracted from alert payloads, and other key details
+    - alerts: each alert's summary, severity, source and dedup key
+    - changes: deploys/config changes linked to the incident, and those on the service
+      in the 24h before it started (with how long before)
+    - dependencies: what the service depends on, what depends on it, alert sources
+    - correlation: incidents PagerDuty considers related, and other open incidents right now
+    - investigation_so_far: responder notes and a technical timeline
+    - links (runbooks, dashboards, incident page) and escalate_to (on-call with contacts)
+    - follow_ups: questions to ask the user next (executive overview, similar incidents)
     """
-    return incidents.get_incident_context(get_client(), incident)
+    return reports.get_engineering_report(get_client(), incident)
+
+
+@mcp.tool()
+@pd_errors_to_tool_errors
+def get_executive_overview(incident: str) -> dict[str, Any]:
+    """Non-technical overview of an incident for an executive or manager: impact, status, next steps.
+
+    `incident` is the incident number (e.g. "6" or "#6") or its ID. Returns:
+    - headline: one sentence covering severity, state and business impact
+    - status: open/acknowledged/resolved, how long, time to acknowledge, who resolved it
+    - impact: urgency, priority, affected service and business services, customer-facing or not
+    - response: owners, who acknowledged, who was paged, escalations, teams
+    - latest_update: the most recent stakeholder status update (or responder note)
+    - key_events: milestones only
+    - next_steps: concrete, rule-based actions (e.g. nobody has acknowledged; schedule a postmortem)
+    Contains no stack traces or alert payloads; use get_engineering_report for those.
+    """
+    return reports.get_executive_overview(get_client(), incident)
 
 
 @mcp.tool()
@@ -145,7 +168,7 @@ def get_incident_timeline(incident: str, limit: int = 200) -> dict[str, Any]:
     """Every event on an incident, oldest first: triggers, notifications (who was paged, how),
     assignments, escalations, acknowledgements, priority changes, notes, status updates, resolution.
 
-    Use when the condensed timeline from get_incident_context isn't enough, e.g. to explain
+    Use when the timeline in get_engineering_report isn't enough, e.g. to explain
     why an acknowledgement took long or who was escalated to. `limit` caps the number of
     (most recent) events, 1-1000.
     """
@@ -157,8 +180,8 @@ def get_incident_timeline(incident: str, limit: int = 200) -> dict[str, Any]:
 def get_alert_details(incident: str, alert_id: str | None = None, limit: int = 10) -> dict[str, Any]:
     """Full payloads of an incident's alerts: custom details, CEF fields, links (runbooks, dashboards).
 
-    get_incident_context trims alert details; use this when you need the complete data.
-    Pass `alert_id` (from get_incident_context) for one alert, or omit it to get up to
+    get_engineering_report summarises alerts; use this when you need the complete data.
+    Pass `alert_id` (from get_alert_details without one) for one alert, or omit it to get up to
     `limit` alerts (1-50).
     """
     return incidents.get_alert_details(get_client(), incident, alert_id, limit)

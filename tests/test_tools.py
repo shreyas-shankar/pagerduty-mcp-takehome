@@ -1,6 +1,5 @@
 from datetime import datetime, timezone
 
-import httpx
 import pytest
 
 from pagerduty_mcp import tools
